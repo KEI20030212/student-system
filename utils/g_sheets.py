@@ -693,34 +693,64 @@ get_all_teacher_names.clear = _raw_get_all_teacher_names.clear
 AI_API_LOCK = threading.Lock()
 
 
-def _safe_ws_update(worksheet, range_name, values, retries=3):
-    """バックグラウンドスレッド用の安全なシート更新（Read消費なし・簡易リトライ付き）"""
+def _is_continuous_skip_row(attendance, advice=""):
+    """連続コマ（報告書省略）の自動生成行かどうかを判定する"""
+    att_str = str(attendance)
+    adv_str = str(advice)
+    return (
+        "報告書省略" in att_str
+        or "報告書統合済み" in adv_str
+        or "報告書に統合" in adv_str
+    )
+
+
+def _get_log_worksheet():
+    """get_worksheetキャッシュの有無に関わらず「授業ログ統合」シートを取得する"""
+    if "get_worksheet" in globals():
+        return get_worksheet("授業ログ統合")
+    gc = get_gc_client()
+    sh = gc.open_by_key(SPREADSHEET_ID)
+    return sh.worksheet("授業ログ統合")
+
+
+def _safe_update_ai_cells(worksheet, row_index, ai_comment, ai_score, retries=3):
+    """バックグラウンドスレッド用の安全なY・Z列更新（Read消費なし・簡易リトライ付き）"""
     for attempt in range(retries):
         try:
-            worksheet.update(values=values, range_name=range_name)
+            worksheet.update(
+                values=[[ai_comment, ai_score]],
+                range_name=f"Y{row_index}:Z{row_index}"
+            )
             return True
         except Exception as e:
             if attempt < retries - 1:
                 time.sleep(5 * (attempt + 1))
             else:
-                print(f"バックグラウンドシート更新失敗 ({range_name}): {e}")
+                print(f"バックグラウンドAI更新失敗 (行 {row_index}): {e}")
                 return False
 
 
 def background_ai_tasks_bulk(worksheet, start_row, ai_tasks_info):
-    """バルク保存後のバックグラウンドAI評価（worksheetを直接受け取りRead消費ゼロ）"""
+    """バルク保存後のバックグラウンドAI評価（スキップ対象を除き、行オフセットで正確に更新）"""
     from utils.ai_feedback import generate_ai_feedback
 
     try:
-        for i, info in enumerate(ai_tasks_info):
-            current_row_index = start_row + i
+        for row_offset, student_name, subject, hw_status, concentration, report_text in ai_tasks_info:
+            # 念のための二重ガード
+            if "報告書統合済み" in str(report_text) or "報告書に統合" in str(report_text):
+                continue
+
+            current_row_index = start_row + row_offset
             ai_score, ai_comment = "B", ""
 
             for attempt in range(5):
                 with AI_API_LOCK:
                     ai_score, ai_comment = generate_ai_feedback(
-                        student_name=info[0], subject=info[1], homework_status=info[2],
-                        concentration=info[3], report_text=info[4]
+                        student_name=student_name,
+                        subject=subject,
+                        homework_status=hw_status,
+                        concentration=concentration,
+                        report_text=report_text
                     )
                     time.sleep(4)
 
@@ -732,7 +762,7 @@ def background_ai_tasks_bulk(worksheet, start_row, ai_tasks_info):
                 else:
                     break
 
-            _safe_ws_update(worksheet, f"Y{current_row_index}:Z{current_row_index}", [[ai_comment, ai_score]])
+            _safe_update_ai_cells(worksheet, current_row_index, ai_comment, ai_score)
             time.sleep(1)
 
     except Exception as e:
@@ -740,7 +770,7 @@ def background_ai_tasks_bulk(worksheet, start_row, ai_tasks_info):
 
 
 def background_ai_task(worksheet, row_index, student_name, subject, homework_status, concentration, report_text):
-    """単発保存後のバックグラウンドAI評価（worksheetを直接受け取りRead消費ゼロ）"""
+    """単発保存後のバックグラウンドAI評価"""
     from utils.ai_feedback import generate_ai_feedback
 
     ai_score, ai_comment = "B", ""
@@ -748,8 +778,11 @@ def background_ai_task(worksheet, row_index, student_name, subject, homework_sta
     for attempt in range(5):
         with AI_API_LOCK:
             ai_score, ai_comment = generate_ai_feedback(
-                student_name=student_name, subject=subject, homework_status=homework_status,
-                concentration=concentration, report_text=report_text
+                student_name=student_name,
+                subject=subject,
+                homework_status=homework_status,
+                concentration=concentration,
+                report_text=report_text
             )
             time.sleep(4)
 
@@ -761,36 +794,50 @@ def background_ai_task(worksheet, row_index, student_name, subject, homework_sta
         else:
             break
 
-    _safe_ws_update(worksheet, f"Y{row_index}:Z{row_index}", [[ai_comment, ai_score]])
+    _safe_update_ai_cells(worksheet, row_index, ai_comment, ai_score)
 
 
 def save_logs_to_spreadsheet(rows):
     if not rows:
         return True
 
-    worksheet = get_worksheet("授業ログ統合")
+    worksheet = _get_log_worksheet()
 
     processed_rows = []
     ai_tasks_info = []
 
-    for row in rows:
+    for idx, raw_row in enumerate(rows):
+        # 呼び出し元のリストを破壊しないようコピー（リトライ時の列増殖防止）
+        row = list(raw_row[:24])
         while len(row) < 24:
             row.append("")
+
+        attendance = str(row[8])
+        advice = str(row[10])
+
+        # 🌟 連続コマ（報告書省略）の行はGemini AI評価をスキップ
+        if _is_continuous_skip_row(attendance, advice):
+            row.extend(["-", "-"])
+            processed_rows.append(row)
+            continue
+
         row.extend(["🔄 AIが考え中...", "-"])
         processed_rows.append(row)
 
         name = str(row[2])
         subject = str(row[3])
         hw_status = f"出した宿題: {row[13]}P, やった宿題: {row[14]}P"
-        report_text = f"【指導アドバイス】{row[10]} 【保護者連絡】{row[11]} 【次回引継ぎ】{row[12]}"
+        report_text = f"【指導アドバイス】{advice} 【保護者連絡】{row[11]} 【次回引継ぎ】{row[12]}"
         concentration = str(row[21])
-        ai_tasks_info.append((name, subject, hw_status, concentration, report_text))
+
+        # 🌟 行オフセット(idx)を一緒に渡し、スキップ行があっても書き込み行がズレないようにする
+        ai_tasks_info.append((idx, name, subject, hw_status, concentration, report_text))
 
     res = worksheet.append_rows(processed_rows, value_input_option="RAW")
     updated_range = res.get('updates', {}).get('updatedRange', '')
     match = re.search(r'[A-Z]+(\d+)', updated_range)
 
-    if match:
+    if match and ai_tasks_info:
         start_row = int(match.group(1))
         t = threading.Thread(
             target=background_ai_tasks_bulk,
@@ -810,36 +857,38 @@ def save_to_spreadsheet(student_id, name, subject, text_name, advanced_p, quiz_r
                         reaction="-", next_bring=""):
     print(f"🌟🌟🌟 保存処理スタート！ ID:{student_id} 生徒名:{name} 🌟🌟🌟")
 
-    worksheet = get_worksheet("授業ログ統合")
+    worksheet = _get_log_worksheet()
     date_str = date.strftime("%Y/%m/%d") if hasattr(date, 'strftime') else str(date)
+
+    skip_ai = _is_continuous_skip_row(attendance, advice)
 
     row_data = [
         date_str, student_id, name, subject, text_name, advanced_p, teacher_name,
         class_type, attendance, class_slot, advice, parent_msg, next_handover,
         assigned_p, completed_p, motivation_rank, hw_reason, hw_fix, next_hw_text,
         next_hw_pages, late_time, concentration, reaction, next_bring,
-        "🔄 AIが考え中...",
+        "-" if skip_ai else "🔄 AIが考え中...",
         "-"
     ]
 
     res = worksheet.append_row(row_data, value_input_option="RAW")
-    updated_range = res.get('updates', {}).get('updatedRange', '')
-    match = re.search(r'[A-Z]+(\d+)', updated_range)
 
-    if match:
-        row_index = match.group(1)
-        hw_status = f"出した宿題: {assigned_p}P, やった宿題: {completed_p}P"
-        report_text = f"【指導アドバイス】{advice}  【保護者連絡】{parent_msg}  【次回引継ぎ】{next_handover}"
+    if not skip_ai:
+        updated_range = res.get('updates', {}).get('updatedRange', '')
+        match = re.search(r'[A-Z]+(\d+)', updated_range)
+        if match:
+            row_index = match.group(1)
+            hw_status = f"出した宿題: {assigned_p}P, やった宿題: {completed_p}P"
+            report_text = f"【指導アドバイス】{advice}  【保護者連絡】{parent_msg}  【次回引継ぎ】{next_handover}"
 
-        t = threading.Thread(
-            target=background_ai_task,
-            args=(worksheet, row_index, name, subject, hw_status, concentration, report_text),
-            daemon=True
-        )
-        t.start()
+            t = threading.Thread(
+                target=background_ai_task,
+                args=(worksheet, row_index, name, subject, hw_status, concentration, report_text),
+                daemon=True
+            )
+            t.start()
 
     return True
-
 
 def get_last_handover(name, subject):
     """「授業ログ統合」シートから特定科目の最新引継ぎ事項を取得"""
