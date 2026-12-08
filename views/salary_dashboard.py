@@ -6,6 +6,7 @@ import math
 import time
 import zipfile
 import io
+import re
 import unicodedata
 
 from utils.api_guard import robust_api_call
@@ -13,7 +14,8 @@ from utils.g_sheets import (
     get_all_logs, 
     load_instructor_master, 
     update_instructor_master,
-    publish_salary_data
+    publish_salary_data,
+    load_system_settings
 )
 from utils.pdf_generator import generate_payslip_pdf
 
@@ -24,16 +26,61 @@ def cached_get_all_logs():
 @st.cache_data(ttl=3600, show_spinner="☁️ 講師マスタを読み込み中...")
 def fetch_instructor_master_cached():
     df = robust_api_call(load_instructor_master, fallback_value=pd.DataFrame())
-    if df.empty or "講師名" not in df.columns:
-        return pd.DataFrame(columns=["講師名", "1:1単価", "1:2単価", "1:3単価", "交通費_田端新町校", "交通費_東十条駅前校", "役職手当"])
+    settings = robust_api_call(load_system_settings, fallback_value={})
+    sys_branch = settings.get("メイン校舎名", "")
+    branches = [b.split(':')[0] for b in sys_branch.split(', ')] if sys_branch else ["その他"]
     
-    # 後方互換性
-    if "交通費_田端新町校" not in df.columns:
-        df["交通費_田端新町校"] = df.get("交通費", 0)
-    if "交通費_東十条駅前校" not in df.columns:
-        df["交通費_東十条駅前校"] = df.get("交通費", 0)
+    default_cols = ["講師名", "1:1単価", "1:2単価", "1:3単価", "役職手当"]
+    for b in branches:
+        default_cols.append(f"交通費_{b}")
+
+    if df.empty or "講師名" not in df.columns:
+        return pd.DataFrame(columns=default_cols)
+    
+    for b in branches:
+        trans_col = f"交通費_{b}"
+        if trans_col not in df.columns:
+            df[trans_col] = df.get("交通費", 0)
         
     return df
+
+def _count_koma_by_type(df_teacher):
+    """
+    同じ「日付 × 授業コマ」ごとに出席生徒数と記録上の授業形態を集計し、
+    連続コマ自動行と途中合流の生徒行が別々に保存されても正確に 1:1 / 1:2 / 1:3 を算出する。
+    """
+    koma_11 = 0
+    koma_12 = 0
+    koma_13 = 0
+
+    for (_, _), grp in df_teacher.groupby(['日付', '授業コマ']):
+        # 欠席以外の出席行を抽出
+        if '出欠' in grp.columns:
+            att_grp = grp[~grp['出欠'].astype(str).str.contains('欠席', na=False)]
+        else:
+            att_grp = grp
+
+        attendee_count = att_grp['生徒名'].nunique() if '生徒名' in att_grp.columns else len(att_grp)
+
+        # 記録されている授業形態（1:1 / 1:2 / 1:3 / 1:1(Q) など）から最大人数を取得
+        recorded_nums = []
+        if '授業形態' in grp.columns:
+            for val in grp['授業形態'].astype(str):
+                m = re.search(r'1:(\d+)', val)
+                if m:
+                    recorded_nums.append(int(m.group(1)))
+        recorded_max = max(recorded_nums) if recorded_nums else 0
+
+        # 出席生徒のユニーク数と記録上の形態の大きい方を採用（上限3）
+        effective_n = min(3, max(attendee_count, recorded_max))
+        if effective_n == 1:
+            koma_11 += 1
+        elif effective_n == 2:
+            koma_12 += 1
+        elif effective_n >= 3:
+            koma_13 += 1
+
+    return koma_11, koma_12, koma_13
 
 def render_salary_dashboard_page():
     st.header("💰 給与・交通費ダッシュボード")
@@ -65,7 +112,9 @@ def render_salary_dashboard_page():
         selected_month = st.selectbox("📅 集計する月を選択", month_options)
     with col_btn:
         if st.button("🔄 給与データを最新に更新", type="primary", use_container_width=True):
-            st.cache_data.clear() 
+            get_all_logs.clear()
+            cached_get_all_logs.clear()
+            fetch_instructor_master_cached.clear()
             st.toast("最新データを取得中...", icon="⏳")
             time.sleep(0.5)
             st.rerun()
@@ -73,6 +122,20 @@ def render_salary_dashboard_page():
     st.divider()
 
     tab_calc, tab_master = st.tabs(["📊 給与計算・明細発行", "👨‍🏫 講師単価・設定変更"])
+
+    settings = robust_api_call(load_system_settings, fallback_value={})
+    sys_branch = settings.get("メイン校舎名", "")
+    branch_dict = {}
+    branches = []
+    if sys_branch:
+        for b in sys_branch.split(', '):
+            if ':' in b:
+                b_name, pref = b.split(':')
+                branch_dict[pref.lower()] = b_name
+                branches.append(b_name)
+    
+    if not branches:
+        branches = ["その他"]
 
     with tab_calc:
         if df_all.empty or selected_month == "データなし":
@@ -85,9 +148,11 @@ def render_salary_dashboard_page():
                 
             def get_branch(sid):
                 sid = str(sid).strip().lower()
-                if sid.startswith('t'): return "田端新町校"
-                elif sid.startswith('h'): return "東十条駅前校"
-                else: return "その他"
+                if sid == "trial": return "体験授業"
+                for pref, b_name in branch_dict.items():
+                    if sid.startswith(pref):
+                        return b_name
+                return "その他"
                 
             df_month['校舎'] = df_month['生徒ID'].apply(get_branch)
 
@@ -103,7 +168,6 @@ def render_salary_dashboard_page():
             valid_teachers = [t for t in df_month_exploded['担当講師'].unique() if t not in ["未入力", "", "nan", "None"]]
             
             summary_list = []
-            branches = ["田端新町校", "東十条駅前校"]
             
             for branch in branches:
                 df_branch = df_month_exploded[df_month_exploded['校舎'] == branch].copy()
@@ -113,7 +177,6 @@ def render_salary_dashboard_page():
                     if df_teacher.empty: continue
                     
                     df_teacher['日付'] = df_teacher['日時'].dt.date
-                    df_teacher = df_teacher.drop_duplicates(subset=['日付', '授業コマ'])
 
                     t_row_df = df_instructors[df_instructors["講師名"] == teacher]
                     if t_row_df.empty:
@@ -132,9 +195,8 @@ def render_salary_dashboard_page():
                         
                         allowance = safe_int(t_row.get('役職手当', 0), 0)
 
-                    koma_11 = len(df_teacher[df_teacher['授業形態'] == '1:1'])
-                    koma_12 = len(df_teacher[df_teacher['授業形態'] == '1:2'])
-                    koma_13 = len(df_teacher[df_teacher['授業形態'] == '1:3'])
+                    # 🌟 連続コマ＆途中合流対応の正確なコマ集計
+                    koma_11, koma_12, koma_13 = _count_koma_by_type(df_teacher)
 
                     total_koma = koma_11 + koma_12 + koma_13
                     koma_salary = (koma_11 * p11) + (koma_12 * p12) + (koma_13 * p13)
@@ -143,7 +205,7 @@ def render_salary_dashboard_page():
                     transport_total = working_days * trans
                     final_salary = koma_salary + transport_total + allowance
 
-                    summary_list.append({
+                    summary_data = {
                         "🏫 校舎": branch, 
                         "👨‍🏫 担当講師": teacher, 
                         "合計コマ数": total_koma,
@@ -155,28 +217,29 @@ def render_salary_dashboard_page():
                         "出勤日数": working_days, 
                         "交通費合計 (円)": int(transport_total), 
                         "💰 最終支給額 (円)": int(final_salary),
-                        # 裏データ
                         "単価_11": p11, "単価_12": p12, "単価_13": p13, 
-                        "単価_交_田端": safe_int(t_row.get('交通費_田端新町校', 0)) if not t_row_df.empty else 0,
-                        "単価_交_東十条": safe_int(t_row.get('交通費_東十条駅前校', 0)) if not t_row_df.empty else 0,
-                    })
+                    }
+                    
+                    for b in branches:
+                        t_key = f"交通費_{b}"
+                        summary_data[f"単価_交_{b}"] = safe_int(t_row.get(t_key, 0)) if not t_row_df.empty else 0
+                        
+                    summary_list.append(summary_data)
 
             if summary_list:
                 df_summary = pd.DataFrame(summary_list)
                 st.subheader(f"📊 {selected_month} の給与一覧")
                 
-                b_tabs = st.tabs(["🏫 田端新町校", "🏫 東十条駅前校", "🏢 全体データ(合算)"])
+                b_tabs = st.tabs([f"🏫 {b}" for b in branches] + ["🏢 全体データ(合算)"])
                 
                 display_cols = [c for c in df_summary.columns if not c.startswith("単価_")]
                 
-                with b_tabs[0]:
-                    df_t = df_summary[df_summary["🏫 校舎"] == "田端新町校"][display_cols]
-                    st.dataframe(df_t, hide_index=True, use_container_width=True)
-                with b_tabs[1]:
-                    df_h = df_summary[df_summary["🏫 校舎"] == "東十条駅前校"][display_cols]
-                    st.dataframe(df_h, hide_index=True, use_container_width=True)
-                with b_tabs[2]:
-                    # 画面表示用の合算処理
+                for i, b in enumerate(branches):
+                    with b_tabs[i]:
+                        df_b = df_summary[df_summary["🏫 校舎"] == b][display_cols]
+                        st.dataframe(df_b, hide_index=True, use_container_width=True)
+                        
+                with b_tabs[-1]:
                     df_total_disp = df_summary.groupby("👨‍🏫 担当講師", as_index=False).agg({
                         "合計コマ数": "sum", "1:1コマ": "sum", "1:2コマ": "sum", "1:3コマ": "sum", 
                         "授業給 (円)": "sum", "出勤日数": "sum", "交通費合計 (円)": "sum", "💰 最終支給額 (円)": "sum"
@@ -197,33 +260,31 @@ def render_salary_dashboard_page():
                 c1, c2 = st.columns(2)
                 with c1:
                     if st.button("📦 全員分の明細をZIP作成", use_container_width=True):
-                        # ==========================================
-                        # 🌟 PDF用の「名寄せ（合算）処理」を実行！
-                        # ==========================================
                         grouped_pdf_data = {}
                         
                         for row in summary_list:
                             t_name = row["👨‍🏫 担当講師"]
                             if t_name not in grouped_pdf_data:
-                                grouped_pdf_data[t_name] = {
+                                pdf_data_init = {
                                     "講師名": t_name,
                                     "単価_11": row["単価_11"], "単価_12": row["単価_12"], "単価_13": row["単価_13"],
-                                    "単価_交_田端": row["単価_交_田端"], "単価_交_東十条": row["単価_交_東十条"],
-                                    "役職手当": row["役職手当 (円)"], # 手当は二重加算しないように1回だけ保持
+                                    "役職手当": row["役職手当 (円)"],
                                     "交通費合計": 0,
-                                    "田端": {"11": 0, "12": 0, "13": 0, "days": 0},
-                                    "東十条": {"11": 0, "12": 0, "13": 0, "days": 0}
                                 }
+                                for b in branches:
+                                    pdf_data_init[f"単価_交_{b}"] = row.get(f"単価_交_{b}", 0)
+                                    pdf_data_init[b] = {"11": 0, "12": 0, "13": 0, "days": 0}
+                                grouped_pdf_data[t_name] = pdf_data_init
                             
-                            b_key = "田端" if row["🏫 校舎"] == "田端新町校" else "東十条"
-                            grouped_pdf_data[t_name][b_key]["11"] += row["1:1コマ"]
-                            grouped_pdf_data[t_name][b_key]["12"] += row["1:2コマ"]
-                            grouped_pdf_data[t_name][b_key]["13"] += row["1:3コマ"]
-                            grouped_pdf_data[t_name][b_key]["days"] += row["出勤日数"]
+                            b_key = row["🏫 校舎"]
+                            if b_key in grouped_pdf_data[t_name]:
+                                grouped_pdf_data[t_name][b_key]["11"] += row["1:1コマ"]
+                                grouped_pdf_data[t_name][b_key]["12"] += row["1:2コマ"]
+                                grouped_pdf_data[t_name][b_key]["13"] += row["1:3コマ"]
+                                grouped_pdf_data[t_name][b_key]["days"] += row["出勤日数"]
                             
                             grouped_pdf_data[t_name]["交通費合計"] += row["交通費合計 (円)"]
 
-                        # ZIPファイルの作成
                         zip_buffer = io.BytesIO()
                         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
                             for pdf_dict in grouped_pdf_data.values():
@@ -254,8 +315,11 @@ def render_salary_dashboard_page():
                     new_12 = st.number_input("1:2 単価", value=int(current_vals.get('1:2単価', 1800)), step=100)
                     new_13 = st.number_input("1:3 単価", value=int(current_vals.get('1:3単価', 2000)), step=100)
                 with col2:
-                    new_trans_t = st.number_input("田端新町校 交通費/日", value=int(current_vals.get('交通費_田端新町校', current_vals.get('交通費', 0))), step=10)
-                    new_trans_h = st.number_input("東十条駅前校 交通費/日", value=int(current_vals.get('交通費_東十条駅前校', current_vals.get('交通費', 0))), step=10)
+                    new_trans = {}
+                    for b in branches:
+                        trans_key = f"交通費_{b}"
+                        new_val = st.number_input(f"{b} 交通費/日", value=int(current_vals.get(trans_key, 0)), step=10)
+                        new_trans[trans_key] = new_val
                     new_allowance = st.number_input("役職手当", value=int(current_vals.get('役職手当', 0)), step=1000)
                 
                 if st.form_submit_button("✅ この内容で保存する", type="primary"):
@@ -263,13 +327,15 @@ def render_salary_dashboard_page():
                     df_instructors.at[idx, '1:1単価'] = new_11
                     df_instructors.at[idx, '1:2単価'] = new_12
                     df_instructors.at[idx, '1:3単価'] = new_13
-                    df_instructors.at[idx, '交通費_田端新町校'] = new_trans_t
-                    df_instructors.at[idx, '交通費_東十条駅前校'] = new_trans_h
+                    
+                    for k, v in new_trans.items():
+                        df_instructors.at[idx, k] = v
+                        
                     df_instructors.at[idx, '役職手当'] = new_allowance
                     
                     with st.spinner("☁️ 保存中..."):
                         if robust_api_call(update_instructor_master, df_instructors, fallback_value=False):
-                            st.cache_data.clear() 
+                            fetch_instructor_master_cached.clear()
                             st.session_state['toast_msg'] = f"✅ {target_teacher} 先生の給料・手当設定を更新しました！"
                             st.rerun()
         
