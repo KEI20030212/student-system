@@ -2,6 +2,7 @@
 
 import streamlit as st
 import datetime
+import re
 import pandas as pd
 from utils.g_sheets import (
     get_all_logs,
@@ -15,6 +16,12 @@ from utils.g_sheets import (
 )
 from utils.g_drive import get_or_create_student_folder
 from utils.api_guard import robust_api_call
+
+TIME_SLOTS = [
+    "Aコマ目 (9:30~11:00)", "Bコマ目 (11:10~12:40)",
+    "0コマ目 (13:10~14:40)", "1コマ目 (14:50~16:20)",
+    "2コマ目 (16:40~18:10)", "3コマ目 (18:20~19:50)", "4コマ目 (20:00~21:30)"
+]
 
 # --- キャッシュ関数群 ---
 def cached_get_all_logs():
@@ -32,10 +39,10 @@ def cached_load_hw_records():
 def cached_get_quiz_master():
     return robust_api_call(get_quiz_master_dict, fallback_value={})
 
-def _filter_out_continuous_skip(df):
-    """「出席（連続コマ・報告書省略）」の自動生成行をレポート対象から除外する"""
+def _split_continuous_skip_logs(df):
+    """通常レポート行と、連続コマ自動生成行（報告書省略）を分離する"""
     if df.empty:
-        return df
+        return df, df
     mask = pd.Series(False, index=df.index)
     for col in ['出欠', '出欠状況']:
         if col in df.columns:
@@ -43,7 +50,50 @@ def _filter_out_continuous_skip(df):
     for col in ['授業アドバイス', 'アドバイス', '授業でのアドバイス']:
         if col in df.columns:
             mask |= df[col].astype(str).str.contains('報告書統合済み|報告書に統合', na=False)
-    return df[~mask]
+    return df[~mask], df[mask]
+
+def _format_combined_period(period1, period2):
+    """2つの授業コマ表記を「1コマ目・2コマ目 (14:50~18:10)」形式に結合する"""
+    p1_str = str(period1).strip()
+    p2_str = str(period2).strip()
+    p1_short = p1_str.split(" ")[0]
+    p2_short = p2_str.split(" ")[0]
+
+    m1 = re.search(r'\(([^~〜\-]+)[~〜\-]([^)]+)\)', p1_str)
+    m2 = re.search(r'\(([^~〜\-]+)[~〜\-]([^)]+)\)', p2_str)
+    if m1 and m2:
+        return f"{p1_short}・{p2_short} ({m1.group(1).strip()}~{m2.group(2).strip()})"
+    return f"{p1_short}・{p2_short}"
+
+def _resolve_display_period(row, student_cont_logs):
+    """メイン行に対応する連続2コマ目があれば、まとめて表示するコマ文字列を返す"""
+    period = str(row.get("授業コマ", "（未入力）")).strip()
+    if student_cont_logs.empty or not period or period == "（未入力）":
+        return period
+
+    teacher = str(row.get("担当講師", "")).strip()
+    origin_short = period.split(" ")[0]
+    expected_next = None
+    if period in TIME_SLOTS:
+        idx = TIME_SLOTS.index(period)
+        if idx + 1 < len(TIME_SLOTS):
+            expected_next = TIME_SLOTS[idx + 1]
+
+    for _, c_row in student_cont_logs.iterrows():
+        c_period = str(c_row.get("授業コマ", "")).strip()
+        if not c_period or c_period == period:
+            continue
+        c_teacher = str(c_row.get("担当講師", "")).strip()
+        c_advice = str(c_row.get("授業アドバイス", c_row.get("アドバイス", c_row.get("授業でのアドバイス", "")))).strip()
+
+        same_teacher = (not teacher or not c_teacher or teacher == c_teacher)
+        matched_by_note = (f"{origin_short}からの連続コマ" in c_advice)
+        matched_by_slot = (expected_next is not None and c_period == expected_next)
+
+        if same_teacher and (matched_by_note or matched_by_slot):
+            return _format_combined_period(period, c_period)
+
+    return period
 
 # --- メイン描画関数 ---
 def render_report_generation_tab(can_use_report):
@@ -86,9 +136,9 @@ def render_report_generation_tab(can_use_report):
 
         df_all_logs['日時'] = pd.to_datetime(df_all_logs['日時'], format='mixed', errors='coerce')
         target_date = pd.to_datetime(selected_date).date()
-        daily_logs = df_all_logs[df_all_logs['日時'].dt.date == target_date]
-        # 🌟 連続コマの自動生成行（報告書省略）をレポート対象から除外
-        daily_logs = _filter_out_continuous_skip(daily_logs)
+        daily_logs_raw = df_all_logs[df_all_logs['日時'].dt.date == target_date]
+        # 🌟 通常行と連続コマ自動生成行に分離（連続行はコマ表記の結合にのみ使用）
+        daily_logs, cont_logs = _split_continuous_skip_logs(daily_logs_raw)
 
         if not df_all_quizzes.empty and "APIエラー発生" not in df_all_quizzes.columns and '日時' in df_all_quizzes.columns:
             df_all_quizzes['日時'] = pd.to_datetime(df_all_quizzes['日時'], format='mixed', errors='coerce')
@@ -172,6 +222,7 @@ def render_report_generation_tab(can_use_report):
                 student_name = student_info.get(name_col, "不明")
 
                 student_classes = daily_logs[daily_logs[id_col].astype(str) == str(student_id)]
+                student_cont_logs = cont_logs[cont_logs[id_col].astype(str) == str(student_id)] if not cont_logs.empty else pd.DataFrame()
                 class_sections = []; advice_sections = []; hw_sections = []; parent_msg_sections = []; bring_sections = []
                 
                 is_myetore_used = False 
@@ -179,7 +230,8 @@ def render_report_generation_tab(can_use_report):
                 for _, row in student_classes.iterrows():
                     teacher = row.get("担当講師", "（未入力）")
                     subject = row.get("科目", "（未入力）")
-                    period = row.get("授業コマ", "（未入力）")
+                    # 🌟 連続コマがある場合は自動で「1コマ目・2コマ目 (14:50~18:10)」表記に変換
+                    period = _resolve_display_period(row, student_cont_logs)
                     
                     text_name = str(row.get("テキスト", "")).strip()
                     if text_name == "nan": text_name = ""
