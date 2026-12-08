@@ -53,16 +53,25 @@ def cached_get_all_logs():
     df = robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
     return df.copy() if not df.empty else df
 
-# 🌟 NEW: 学校ワーク複数入力用のプレフィックス(num_sw, sw_text, sw_s, sw_e)を追加
+# 🌟 5万文字エラー対策: プレフィックス末尾に "_" を付けて無関係なセッション変数の混入を防止
 DRAFT_PREFIXES = (
-    "num_blocks", "class_date", "class_type", 
-    "sb_", "sel_student", "new_name", "att", "late", "sub", "texts", "new_usage_text", 
-    "adv_start", "adv_end", "adv_unit", "adv_ranges_num", "adv_s", "adv_e",
-    "num_q", "q_name", "q_chap", "q_score", "w",
-    "cont", "hw_forgot", "done_start", "done_end", "conc", "reac", "hw_texts", "new_hw_text", 
-    "n_start", "n_end", "hw_unit", "advc", "p_msg", "next_h", "d_s", "d_e", "n_s", "n_e", "hw_ranges_num",
-    "hw_reason", "hw_fix", "bring", "num_sw", "sw_text", "sw_s", "sw_e"
+    "class_date_", "class_type_", 
+    "sb_", "sel_student_", "new_name_", "att_", "late_", "sub_", "texts_", "new_usage_text_", 
+    "adv_start_", "adv_end_", "adv_unit_", "adv_ranges_num_", "adv_s_", "adv_e_",
+    "num_q_", "q_name_", "q_chap_", "q_score_", "w_",
+    "cont_", "hw_forgot_", "done_start_", "done_end_", "conc_", "reac_", "hw_texts_", "new_hw_text_", 
+    "n_start_", "n_end_", "hw_unit_", "advc_", "p_msg_", "next_h_", "d_s_", "d_e_", "n_s_", "n_e_", "hw_ranges_num_",
+    "hw_reason_", "hw_fix_", "bring_", "num_sw_", "sw_text_", "sw_s_", "sw_e_"
 )
+
+ATT_CONTINUOUS_SKIP = "出席（連続コマ・報告書省略）"
+
+def _is_safe_draft_value(v):
+    if v is None or isinstance(v, (str, int, float, bool, datetime.date, datetime.datetime)):
+        return True
+    if isinstance(v, list):
+        return all(isinstance(x, (str, int, float, bool)) for x in v)
+    return False
 
 REACTION_HINTS = {
     "原因を分析した": "💡 【ヒント】「なぜ間違えたか」を自分で気づけた姿勢を具体的に褒めると効果的です。",
@@ -100,7 +109,7 @@ def render_multi_input_page():
         if c1.button("☁ 保存", use_container_width=True):
             draft = {}
             for k, v in st.session_state.items():
-                if any(k.startswith(p) for p in DRAFT_PREFIXES):
+                if (k == "num_blocks" or k.startswith(DRAFT_PREFIXES)) and _is_safe_draft_value(v):
                     draft[k] = v
             
             if not draft or len(draft) < 3:
@@ -155,7 +164,8 @@ def render_multi_input_page():
         st.warning("生徒データが取得できませんでした。")
 
     teacher_names = safe_get_teacher_names()
-    text_options = list(cached_get_textbook_master().keys())
+    textbook_master = cached_get_textbook_master()
+    text_options = list(textbook_master.keys())
     
     quiz_details = cached_get_quiz_master()
     quiz_names = []
@@ -168,8 +178,10 @@ def render_multi_input_page():
         quiz_names = ["設定なし"]
 
     df_all_logs = cached_get_all_logs()
+    type_advice_dict = cached_get_type_advice()  # 🌟 ループ外で1回だけ取得
 
     st.write("### 🗂️ 授業コマの管理")
+    st.caption("💡 同じ生徒で2コマ連続の授業を行った場合、片方のコマで出欠を **「出席（連続コマ・報告書省略）」** にすると、報告書を1つにまとめつつ給与・授業形態を2コマ分正しく集計できます。")
     num_blocks = st.session_state.get('num_blocks', 1)
 
     col_add, col_del, _ = st.columns([2, 2, 6])
@@ -206,6 +218,7 @@ def render_multi_input_page():
 
             num_students = int(class_type.split(":")[1].replace("(Q)", ""))
             
+            # 出席者数のカウント（「出席（連続コマ・報告書省略）」も出席としてカウント）
             actual_attendees = 0
             for temp_i in range(num_students):
                 if st.session_state.get(f"saved_flag_{b}_{temp_i}", False):
@@ -252,7 +265,6 @@ def render_multi_input_page():
                                 name = selected_student.split(" - ")[1]
 
                             if name:
-                                type_advice_dict = cached_get_type_advice()
                                 student_type_str = ""
                                 if not student_df.empty and 'タイプ' in student_df.columns:
                                     row = student_df[student_df['生徒名'] == name]
@@ -268,23 +280,80 @@ def render_multi_input_page():
                                     if advices:
                                         st.info("💡 **指導アドバイス（生徒タイプ別）**\n" + "\n".join(advices))
 
-                                attendance = st.selectbox("📅 出欠状況", ["出席（通常）", "出席（振替授業を消化）", "欠席（後日振替あり）", "欠席（振替なし）"], key=f"att_{b}_{i}")
-                                late_time = st.number_input("⏰ 遅刻時間 (分)", min_value=0, value=0, step=5, key=f"late_{b}_{i}")
+                                attendance = st.selectbox(
+                                    "📅 出欠状況",
+                                    [
+                                        "出席（通常）",
+                                        "出席（振替授業を消化）",
+                                        ATT_CONTINUOUS_SKIP,
+                                        "欠席（後日振替あり）",
+                                        "欠席（振替なし）"
+                                    ],
+                                    key=f"att_{b}_{i}"
+                                )
 
-                                if "欠席" in attendance:
+                                # 🌟 NEW: 連続コマ（報告書省略）モード
+                                if attendance == ATT_CONTINUOUS_SKIP:
+                                    st.info("🔗 **連続コマ（報告書省略）モード**\n\n進捗・宿題・コメントの入力はスキップされます。給与計算およびこのコマの授業形態（1:1 / 1:2 / 1:3）には出席1名として正しく反映されます。")
+                                    continuous_note = "（連続コマのため別コマの報告書に統合）"
+                                    input_data_list.append({
+                                        "original_idx": i,
+                                        "student_id": student_id, "name": name, "subject": "-", "text_name": "-",
+                                        "advanced_p": "-", "advanced_p_str": "-", "quiz_records": [],
+                                        "w_nums_for_sheet": "", "attendance": attendance,
+                                        "late_time": 0, "concentration": "-", "reaction": "-",
+                                        "advice": continuous_note, "parent_msg": "-", "next_handover": "-",
+                                        "assigned_p": 0, "completed_p": 0, "motivation_rank": 0,
+                                        "next_hw_text": "-", "next_hw_pages": "-", "is_trial": is_trial,
+                                        "is_continuous_skip": True,
+                                        "hw_reason": "", "hw_fix": "", "next_bring": "",
+                                        "sw_records": []
+                                    })
+
+                                    st.write("")
+                                    if st.button(f"🔗 {name} の連続コマ記録を個別に保存", key=f"save_single_{b}_{i}", use_container_width=True):
+                                        with st.status(f"{name} の連続コマ記録を保存中...", expanded=True) as status:
+                                            success = robust_api_call(
+                                                save_to_spreadsheet,
+                                                student_id=student_id, name=name, subject="-", text_name="-",
+                                                advanced_p="-", quiz_records=[], date=date,
+                                                teacher_name=teacher_name, class_type=actual_class_type,
+                                                attendance=attendance, class_slot=class_slot,
+                                                advice=continuous_note, parent_msg="-", next_handover="-",
+                                                assigned_p=0, completed_p=0, motivation_rank=0,
+                                                next_hw_text="-", next_hw_pages="-", late_time=0,
+                                                concentration="-", reaction="-",
+                                                hw_reason="", hw_fix="", next_bring="",
+                                                fallback_value=False
+                                            )
+                                            if success:
+                                                status.update(label="保存完了！", state="complete", expanded=False)
+                                                st.success(f"✅ {name} の連続コマ記録（{actual_class_type}）を保存しました！")
+                                                st.session_state[f"saved_flag_{b}_{i}"] = True
+                                                st.session_state[f"saved_name_{b}_{i}"] = name
+                                                st.session_state[f"saved_att_{b}_{i}"] = attendance
+                                                single_save_triggered = True
+                                            else:
+                                                status.update(label="保存失敗", state="error", expanded=True)
+                                                st.error(f"❌ {name} の保存に失敗しました。通信状況を確認して再度お試しください。")
+
+                                elif "欠席" in attendance:
+                                    late_time = st.number_input("⏰ 遅刻時間 (分)", min_value=0, value=0, step=5, key=f"late_{b}_{i}")
                                     st.warning("欠席のため、進捗・テスト入力はスキップされます。")
                                     input_data_list.append({
                                         "original_idx": i, 
                                         "student_id": student_id, "name": name, "subject": "-", "text_name": "-", "advanced_p": "-", 
-                                        "quiz_records": [], "w_nums_for_sheet": "", "attendance": attendance,
+                                        "advanced_p_str": "-", "quiz_records": [], "w_nums_for_sheet": "", "attendance": attendance,
                                         "late_time": late_time, "concentration": "-", "reaction": "-",
                                         "advice": "-", "parent_msg": "-", "next_handover": "-",
                                         "assigned_p": 0, "completed_p": 0, "motivation_rank": 0, 
                                         "next_hw_text": "-", "next_hw_pages": "-", "is_trial": is_trial,
+                                        "is_continuous_skip": False,
                                         "hw_reason": "", "hw_fix": "", "next_bring": "",
                                         "sw_records": []
                                     })
                                 else:
+                                    late_time = st.number_input("⏰ 遅刻時間 (分)", min_value=0, value=0, step=5, key=f"late_{b}_{i}")
                                     subject = st.selectbox("科目", ["英語", "数学", "国語", "理科", "社会"], index=None, placeholder="科目を選択", key=f"sub_{b}_{i}")
                                     
                                     if not subject:
@@ -315,6 +384,9 @@ def render_multi_input_page():
                                                 if not df_all_logs.empty and "APIエラー発生" not in df_all_logs.columns:
                                                     name_col = '生徒名' if '生徒名' in df_all_logs.columns else '名前'
                                                     df_s = df_all_logs[(df_all_logs[name_col] == name) & (df_all_logs['科目'] == subject)].copy()
+                                                    # 🌟 報告書省略の連続コマ行は前回データ参照から除外
+                                                    if not df_s.empty and '出欠' in df_s.columns:
+                                                        df_s = df_s[~df_s['出欠'].astype(str).str.contains('報告書省略', na=False)]
                                                     
                                                     if not df_s.empty:
                                                         df_s['日時'] = pd.to_datetime(df_s['日時'], format='mixed', errors='coerce')
@@ -421,7 +493,7 @@ def render_multi_input_page():
                                                             hw_fix_val = fix_sel
 
                                         # ==========================================
-                                        # 🌟 NEW: 2. 学校ワークの進捗記録
+                                        # 2. 学校ワークの進捗記録
                                         # ==========================================
                                         with st.expander("🎒 2. 学校ワーク進捗の記録（任意）", expanded=True):
                                             st.caption("授業中に学校のワーク等を進めた場合は、ページ数を記録してください。")
@@ -470,7 +542,7 @@ def render_multi_input_page():
                                                     st.caption(f"📘 {text_name} の進捗")
                                                     
                                                     if "Myeトレ" in text_name:
-                                                        units_raw = cached_get_textbook_master().get(text_name, {})
+                                                        units_raw = textbook_master.get(text_name, {})
                                                         
                                                         if isinstance(units_raw, dict):
                                                             unit_options = [str(v).strip() if str(v).strip() else str(k).strip() for k, v in units_raw.items()]
@@ -579,7 +651,7 @@ def render_multi_input_page():
                                                             st.write(f"📘 **{hw_text}** の宿題")
                                                             
                                                             if "Myeトレ" in hw_text:
-                                                                units_raw = cached_get_textbook_master().get(hw_text, {})
+                                                                units_raw = textbook_master.get(hw_text, {})
                                                                 
                                                                 if isinstance(units_raw, dict):
                                                                     unit_options = [str(v).strip() if str(v).strip() else str(k).strip() for k, v in units_raw.items()]
@@ -648,6 +720,7 @@ def render_multi_input_page():
                                             "next_hw_text": selected_hw_text_str, 
                                             "next_hw_pages": next_hw_pages_str,
                                             "is_trial": is_trial,
+                                            "is_continuous_skip": False,
                                             "hw_reason": hw_reason_val,
                                             "hw_fix": hw_fix_val,
                                             "next_bring": next_bring_val,
@@ -727,18 +800,22 @@ def render_multi_input_page():
                         all_main_log_rows = []
                         all_class_quiz_rows = []
                         all_school_work_rows = []
+                        pending_updates = []
+                        absent_indices = []
                         
                         date_str = date.strftime("%Y/%m/%d") if hasattr(date, 'strftime') else str(date)
                         
                         for data in input_data_list:
                             options_idx = data["original_idx"]
                             
-                            if "欠席" in data.get("attendance", "") or st.session_state.get(f"saved_flag_{b}_{options_idx}", False):
-                                st.session_state[f"saved_flag_{b}_{options_idx}"] = True
-                                st.session_state[f"saved_att_{b}_{options_idx}"] = data.get("attendance", "")
+                            if st.session_state.get(f"saved_flag_{b}_{options_idx}", False):
                                 continue
 
-                            # 🌟 ここが超重要！スプレッドシートのA〜X列（24列分）と1対1で完全一致するように並べたリストです
+                            if "欠席" in data.get("attendance", ""):
+                                absent_indices.append((options_idx, data.get("name", "生徒"), data.get("attendance", "")))
+                                continue
+
+                            # スプレッドシートのA〜X列（24列分）
                             all_main_log_rows.append([
                                 date_str,                                    # A: 日時
                                 data.get("student_id", ""),                  # B: 生徒ID
@@ -779,38 +856,51 @@ def render_multi_input_page():
                                         date_str, data["student_id"], data["name"], data["subject"], 
                                         sw_rec["text"], sw_rec["start"], sw_rec["end"], teacher_name
                                     ])
-                                    
-                            if data["attendance"] != "欠席（振替なし）" and "欠席" not in data["attendance"] and not data.get("is_trial"):
-                                try:
-                                    robust_api_call(update_student_homework_rate, data["name"], data["subject"], data["assigned_p"], data["completed_p"])
-                                except Exception:
-                                    pass 
-                                    
-                            st.session_state[f"saved_flag_{b}_{options_idx}"] = True
-                            st.session_state[f"saved_name_{b}_{options_idx}"] = data["name"]
-                            st.session_state[f"saved_att_{b}_{options_idx}"] = data.get("attendance", "")
+
+                            pending_updates.append(data)
 
                         all_success = True
                         
                         if all_main_log_rows:
                             status.write("📝 全員のメイン記録を一括送信中...")
-                            success = robust_api_call(save_logs_to_spreadsheet, all_main_log_rows)
+                            success = robust_api_call(save_logs_to_spreadsheet, all_main_log_rows, fallback_value=False)
                             if not success:
                                 all_success = False
                                 
                         if all_success and all_class_quiz_rows:
                             status.write("💯 全員の小テスト記録を一括送信中...")
-                            success_q = robust_api_call(save_quizzes_to_dedicated_sheet, all_class_quiz_rows)
+                            success_q = robust_api_call(save_quizzes_to_dedicated_sheet, all_class_quiz_rows, fallback_value=False)
                             if not success_q:
                                 all_success = False
                                 
                         if all_success and all_school_work_rows:
                             status.write("🎒 学校ワークの進捗を送信中...")
-                            success_sw = robust_api_call(save_school_work_progress_logs, all_school_work_rows)
+                            success_sw = robust_api_call(save_school_work_progress_logs, all_school_work_rows, fallback_value=False)
                             if not success_sw:
                                 all_success = False
 
                         if all_success:
+                            # 🌟 保存成功後にはじめてフラグ確定＆履行率更新を実行（連続コマ省略者は履行率更新をスキップ）
+                            for options_idx, abs_name, abs_att in absent_indices:
+                                st.session_state[f"saved_flag_{b}_{options_idx}"] = True
+                                st.session_state[f"saved_name_{b}_{options_idx}"] = abs_name
+                                st.session_state[f"saved_att_{b}_{options_idx}"] = abs_att
+
+                            for data in pending_updates:
+                                options_idx = data["original_idx"]
+                                if (
+                                    "欠席" not in data["attendance"]
+                                    and not data.get("is_trial")
+                                    and not data.get("is_continuous_skip")
+                                ):
+                                    try:
+                                        robust_api_call(update_student_homework_rate, data["name"], data["subject"], data["assigned_p"], data["completed_p"])
+                                    except Exception:
+                                        pass
+                                st.session_state[f"saved_flag_{b}_{options_idx}"] = True
+                                st.session_state[f"saved_name_{b}_{options_idx}"] = data["name"]
+                                st.session_state[f"saved_att_{b}_{options_idx}"] = data.get("attendance", "")
+
                             status.update(label="保存完了！", state="complete", expanded=False)
                             st.success(f"✅ コマ {b+1}（{actual_attendees}名）の記録を保存しました！")
                             st.session_state['last_saved_time'] = None 
