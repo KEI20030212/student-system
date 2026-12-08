@@ -52,15 +52,15 @@ def cached_get_all_logs():
     df = robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
     return df.copy() if not df.empty else df
 
-# 🌟 集団指導用の下書きキープレフィックス（末尾 "_" で厳密化＋連続コマキー追加）
+# 🌟 集団指導用の下書きキープレフィックス（共通の連続コマキー g_next_cont_ のみ保持）
 DRAFT_PREFIXES = (
     "g_date_", "g_teacher_", "g_slot_", "g_sub_", "g_num_s_", "g_next_cont_",
     "g_texts_", "g_new_text_", "g_adv_unit_", "g_adv_ranges_num_", "g_adv_s_", "g_adv_e_",
     "g_num_q_", "g_q_name_", "g_q_chap_", 
     "g_hw_texts_", "g_new_hw_text_", "g_hw_ranges_num_", "g_hw_unit_", "g_n_s_", "g_n_e_", "g_bring_",
-    "s_sel_", "s_new_", "s_att_", "s_late_", "s_next_cont_", "s_cont_", "s_hw_forgot_", "s_done_start_", "s_done_end_", "s_d_s_", "s_d_e_",
+    "s_sel_", "s_new_", "s_att_", "s_late_", "s_cont_", "s_hw_forgot_", "s_done_start_", "s_done_end_", "s_d_s_", "s_d_e_",
     "s_hw_reason_", "s_hw_fix_", "s_q_score_", "s_w_", "s_conc_", "s_reac_", "s_advc_", "s_pmsg_", "s_next_h_",
-    "saved_flag_", "saved_name_", "saved_att_", "saved_next_cont_"
+    "saved_flag_", "saved_name_", "saved_att_"
 )
 
 ATT_CONTINUOUS_AUTO = "出席（連続コマ・報告書省略）"
@@ -122,13 +122,6 @@ def _build_continuous_next_row(date_str, student_id, name, teacher_name,
         reaction="-",
         next_bring=""
     )
-
-def _sync_group_continuous(b):
-    """クラス共通の連続コマチェックを全生徒のチェックへ一括反映する"""
-    val = st.session_state.get(f"g_next_cont_{b}", False)
-    n = int(st.session_state.get(f"g_num_s_{b}", 5))
-    for idx in range(n):
-        st.session_state[f"s_next_cont_{b}_{idx}"] = val
 
 def add_tab():
     st.session_state['num_blocks'] = st.session_state.get('num_blocks', 1) + 1
@@ -213,10 +206,10 @@ def render_group_input_page():
     quiz_names = list(set([k.split("_", 1)[0] for k in quiz_details.keys() if "_" in k])) or ["設定なし"]
 
     df_all_logs = cached_get_all_logs()
-    type_advice_dict = cached_get_type_advice()  # 🌟 ループ外で1回だけ取得
+    type_advice_dict = cached_get_type_advice()
 
     st.write("### 🗂️ 授業コマの管理")
-    st.caption("💡 2コマ連続のクラス（または一部生徒のみ連続）の場合は、基本情報または生徒欄の **「🔗 次のコマも連続受講」** にチェックを入れて保存してください。")
+    st.caption("💡 2コマ連続のクラスの場合は、「1. クラスの基本情報」内の **「🔗 このクラスは次のコマも連続受講」** にチェックを入れて保存してください。")
     num_blocks = st.session_state.get('num_blocks', 1)
 
     col_add, col_del, _ = st.columns([2, 2, 6])
@@ -246,36 +239,29 @@ def render_group_input_page():
                 next_class_slot = TIME_SLOTS[slot_idx + 1] if 0 <= slot_idx < len(TIME_SLOTS) - 1 else None
                 next_slot_short = next_class_slot.split(" ")[0] if next_class_slot else ""
 
-                # 🌟 NEW: クラス共通の連続コマチェック（ON/OFFで全生徒へ一括同期・個別変更も可）
+                # 🌟 クラス共通の連続コマチェック（これ1つだけで出席者全員分に適用）
                 g_is_next_continuous = False
                 if next_class_slot:
                     g_is_next_continuous = st.checkbox(
-                        f"🔗 このクラスは次のコマ（{next_slot_short}）も連続受講（報告書を1つに統合・生徒ごとの個別変更可）",
-                        key=f"g_next_cont_{b}",
-                        on_change=_sync_group_continuous,
-                        args=(b,)
+                        f"🔗 このクラスは次のコマ（{next_slot_short}）も連続受講（報告書を1つに統合）",
+                        key=f"g_next_cont_{b}"
                     )
                     if g_is_next_continuous:
-                        st.caption(f"✅ 保存時に **{next_class_slot}** の給与カウント用記録も自動で追加されます（1コマだけの生徒は下の個別欄でチェックを外してください）。")
+                        st.caption(f"✅ 保存時に、出席者全員分の **{next_class_slot}** の給与カウント用記録も自動で追加されます。")
 
             if not teacher_name or not class_slot or not subject:
                 st.info("👆 講師、コマ、科目を選択すると、授業内容の設定が開きます。")
                 continue 
 
-            # クラス全体での現在出席数＆連続コマ出席数を事前集計（個別保存時の形態判定用）
+            # クラス全体での現在出席数を事前集計（個別保存時の形態判定用）
             actual_attendees_total = 0
-            next_cont_attendees_total = 0
             for temp_i in range(num_students):
                 if st.session_state.get(f"saved_flag_{b}_{temp_i}", False):
                     att_st = st.session_state.get(f"saved_att_{b}_{temp_i}", "出席（通常）")
-                    cont_fl = st.session_state.get(f"saved_next_cont_{b}_{temp_i}", False)
                 else:
                     att_st = st.session_state.get(f"s_att_{b}_{temp_i}", "出席（通常）")
-                    cont_fl = st.session_state.get(f"s_next_cont_{b}_{temp_i}", g_is_next_continuous)
                 if "欠席" not in att_st:
                     actual_attendees_total += 1
-                    if next_class_slot and cont_fl:
-                        next_cont_attendees_total += 1
 
             # ---------------------------------------------------------
             # 🌟 共通設定（テキスト・進捗・宿題・小テスト）
@@ -425,20 +411,9 @@ def render_group_input_page():
                             "attendance": attendance, "late_time": late_time, "concentration": "-", "reaction": "-",
                             "advice": "-", "parent_msg": "-", "next_handover": "-", "assigned_p": 0, "completed_p": 0, 
                             "motivation_rank": 0, "next_hw_text": g_hw_text_str, "next_hw_pages": g_hw_pages_str, 
-                            "is_trial": is_trial, "is_next_continuous": False, "hw_reason": "", "hw_fix": "", "next_bring": g_bring
+                            "is_trial": is_trial, "hw_reason": "", "hw_fix": "", "next_bring": g_bring
                         })
                         continue
-
-                    # 🌟 NEW: 生徒ごとの2コマ連続受講チェック（クラス共通設定を初期値として引き継ぎ、個別調整可）
-                    is_next_continuous = False
-                    if next_class_slot:
-                        s_cont_key = f"s_next_cont_{b}_{i}"
-                        if s_cont_key not in st.session_state:
-                            st.session_state[s_cont_key] = g_is_next_continuous
-                        is_next_continuous = st.checkbox(
-                            f"🔗 次のコマ（{next_slot_short}）も連続受講（報告書を1つに統合）",
-                            key=s_cont_key
-                        )
 
                     st.write("---")
                     
@@ -453,7 +428,7 @@ def render_group_input_page():
                         if not df_all_logs.empty and "APIエラー発生" not in df_all_logs.columns:
                             name_col = '生徒名' if '生徒名' in df_all_logs.columns else '名前'
                             df_s = df_all_logs[(df_all_logs[name_col] == name) & (df_all_logs['科目'] == subject)].copy()
-                            # 🌟 連続コマ自動生成行（報告書省略）は除外
+                            # 連続コマ自動生成行（報告書省略）は除外
                             if not df_s.empty and '出欠' in df_s.columns:
                                 df_s = df_s[~df_s['出欠'].astype(str).str.contains('報告書省略', na=False)]
                             if not df_s.empty:
@@ -542,21 +517,19 @@ def render_group_input_page():
                         "concentration": conc or "-", "reaction": reac or "-", "advice": advc, "parent_msg": pmsg, 
                         "next_handover": nh, "assigned_p": assigned_p, "completed_p": completed_p, 
                         "motivation_rank": motivation_rank, "next_hw_text": g_hw_text_str, "next_hw_pages": g_hw_pages_str, 
-                        "is_trial": is_trial, "is_next_continuous": is_next_continuous,
-                        "hw_reason": hw_reason_val, "hw_fix": hw_fix_val, "next_bring": g_bring
+                        "is_trial": is_trial, "hw_reason": hw_reason_val, "hw_fix": hw_fix_val, "next_bring": g_bring
                     })
 
                     # ==========================================
-                    # 👤 【個別保存】の処理（連続コマON時は2行一括送信）
+                    # 👤 【個別保存】の処理（共通チェックON時は2行一括送信）
                     # ==========================================
-                    single_btn_label = f"👤 {name} を保存（連続2コマ分）" if (is_next_continuous and next_class_slot) else f"👤 {name} を個別に保存"
+                    single_btn_label = f"👤 {name} を保存（連続2コマ分）" if (g_is_next_continuous and next_class_slot) else f"👤 {name} を個別に保存"
                     if st.button(single_btn_label, key=f"save_s_{b}_{i}", use_container_width=True):
                         with st.status(f"{name} を保存中...", expanded=True) as status:
                             date_str_s = date.strftime("%Y/%m/%d") if hasattr(date, 'strftime') else str(date)
                             actual_class_type = f"集団({max(1, actual_attendees_total)}名)"
-                            next_class_type = f"集団({max(1, next_cont_attendees_total)}名)"
 
-                            if is_next_continuous and next_class_slot:
+                            if g_is_next_continuous and next_class_slot:
                                 main_row = _build_main_log_row(
                                     date_str_s, student_id, name, subject, g_text_name_str, g_advanced_p_str,
                                     teacher_name, actual_class_type, attendance, class_slot, advc, pmsg, nh,
@@ -565,7 +538,7 @@ def render_group_input_page():
                                 )
                                 cont_row = _build_continuous_next_row(
                                     date_str_s, student_id, name, teacher_name,
-                                    next_class_type, next_class_slot, class_slot
+                                    actual_class_type, next_class_slot, class_slot
                                 )
                                 success = robust_api_call(
                                     save_logs_to_spreadsheet, [main_row, cont_row], fallback_value=False
@@ -599,7 +572,6 @@ def render_group_input_page():
                                 st.session_state[f"saved_flag_{b}_{i}"] = True
                                 st.session_state[f"saved_name_{b}_{i}"] = name
                                 st.session_state[f"saved_att_{b}_{i}"] = attendance
-                                st.session_state[f"saved_next_cont_{b}_{i}"] = is_next_continuous
                                 single_save_triggered = True
                             else:
                                 status.update(label="保存失敗", state="error")
@@ -608,19 +580,14 @@ def render_group_input_page():
             st.divider()
             
             # ==========================================
-            # 🚀 【全員まとめて保存】完全バルク対応版（連続コマ自動生成含む）
+            # 🚀 【全員まとめて保存】完全バルク対応版（共通チェックのみで判定）
             # ==========================================
             if len(input_data_list) > 0:
                 actual_attendees = sum(1 for data in input_data_list if "欠席" not in data["attendance"])
-                next_cont_attendees = sum(
-                    1 for data in input_data_list
-                    if "欠席" not in data["attendance"] and next_class_slot and data.get("is_next_continuous")
-                )
                 actual_class_type = f"集団({max(1, actual_attendees)}名)"
-                next_actual_class_type = f"集団({max(1, next_cont_attendees)}名)"
 
-                if next_class_slot and next_cont_attendees > 0:
-                    st.info(f"🔗 **連続コマ自動登録あり**: 保存時に **{next_class_slot}** に **{next_cont_attendees}名（{next_actual_class_type}）** 分の給与カウント用記録が自動追加されます。")
+                if g_is_next_continuous and next_class_slot and actual_attendees > 0:
+                    st.info(f"🔗 **連続コマ自動登録あり**: 保存時に **{next_class_slot}** にも **{actual_attendees}名（{actual_class_type}）** 分の給与カウント用記録が自動追加されます。")
 
                 btn_label = f"🚀 クラス {b+1} の全員をまとめて保存する" if len(input_data_list) == num_students else f"🚀 未保存の {len(input_data_list)}名 をまとめて保存"
 
@@ -671,14 +638,14 @@ def render_group_input_page():
                                 data.get("next_bring", "")
                             ))
 
-                            # 🌟 連続コマONの生徒は、次のコマ用レコードを自動生成
-                            if next_class_slot and data.get("is_next_continuous"):
+                            # 🌟 共通チェックONなら出席者全員の次コマ用レコードを自動生成
+                            if g_is_next_continuous and next_class_slot:
                                 all_continuous_next_rows.append(_build_continuous_next_row(
                                     date_str=date_str,
                                     student_id=data.get("student_id", ""),
                                     name=data.get("name", ""),
                                     teacher_name=teacher_name,
-                                    next_class_type=next_actual_class_type,
+                                    next_class_type=actual_class_type,
                                     next_class_slot=next_class_slot,
                                     origin_slot=class_slot
                                 ))
@@ -714,12 +681,10 @@ def render_group_input_page():
                                 all_success = False
 
                         if all_success:
-                            # 🌟 保存成功後にはじめてフラグ確定＆履行率更新を実行
                             for o_idx, abs_name, abs_att in absent_indices:
                                 st.session_state[f"saved_flag_{b}_{o_idx}"] = True
                                 st.session_state[f"saved_name_{b}_{o_idx}"] = abs_name
                                 st.session_state[f"saved_att_{b}_{o_idx}"] = abs_att
-                                st.session_state[f"saved_next_cont_{b}_{o_idx}"] = False
 
                             for data in pending_updates:
                                 o_idx = data["original_idx"]
@@ -731,7 +696,6 @@ def render_group_input_page():
                                 st.session_state[f"saved_flag_{b}_{o_idx}"] = True
                                 st.session_state[f"saved_name_{b}_{o_idx}"] = data["name"]
                                 st.session_state[f"saved_att_{b}_{o_idx}"] = data.get("attendance", "")
-                                st.session_state[f"saved_next_cont_{b}_{o_idx}"] = data.get("is_next_continuous", False)
 
                             status.update(label="保存完了！", state="complete", expanded=False)
                             if all_continuous_next_rows:
@@ -758,10 +722,10 @@ def render_group_input_page():
         target_prefixes = [
             "g_adv_s", "g_adv_e", "g_adv_unit", "g_adv_ranges_num", "g_q_name", "g_q_chap",
             "g_n_s", "g_n_e", "g_hw_unit", "g_hw_ranges_num",
-            "s_sel", "s_new", "s_att", "s_late", "s_next_cont", "s_cont", "s_hw_forgot",
+            "s_sel", "s_new", "s_att", "s_late", "s_cont", "s_hw_forgot",
             "s_done_start", "s_done_end", "s_d_s", "s_d_e", "s_hw_reason", "s_hw_fix",
             "s_q_score", "s_w", "s_conc", "s_reac", "s_advc", "s_pmsg", "s_next_h",
-            "saved_flag", "saved_name", "saved_att", "saved_next_cont"
+            "saved_flag", "saved_name", "saved_att"
         ]
         
         for key in list(st.session_state.keys()):
