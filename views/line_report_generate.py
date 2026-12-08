@@ -11,23 +11,39 @@ from utils.g_sheets import (
     update_sent_flag,
     get_quiz_master_dict,
     get_all_accounts,
-    load_system_settings # 🌟 動的に校舎や教室長を取得するため追加
+    load_system_settings
 )
 from utils.g_drive import get_or_create_student_folder
 from utils.api_guard import robust_api_call
 
 # --- キャッシュ関数群 ---
 def cached_get_all_logs():
-    return robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
+    df = robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
+    return df.copy() if not df.empty else df
 
 def cached_load_quiz_records():
-    return robust_api_call(load_quiz_records, fallback_value=pd.DataFrame())
+    df = robust_api_call(load_quiz_records, fallback_value=pd.DataFrame())
+    return df.copy() if not df.empty else df
 
 def cached_load_hw_records():
-    return robust_api_call(load_school_homework_data, fallback_value=pd.DataFrame())
+    df = robust_api_call(load_school_homework_data, fallback_value=pd.DataFrame())
+    return df.copy() if not df.empty else df
 
 def cached_get_quiz_master():
     return robust_api_call(get_quiz_master_dict, fallback_value={})
+
+def _filter_out_continuous_skip(df):
+    """「出席（連続コマ・報告書省略）」の自動生成行をレポート対象から除外する"""
+    if df.empty:
+        return df
+    mask = pd.Series(False, index=df.index)
+    for col in ['出欠', '出欠状況']:
+        if col in df.columns:
+            mask |= df[col].astype(str).str.contains('報告書省略', na=False)
+    for col in ['授業アドバイス', 'アドバイス', '授業でのアドバイス']:
+        if col in df.columns:
+            mask |= df[col].astype(str).str.contains('報告書統合済み|報告書に統合', na=False)
+    return df[~mask]
 
 # --- メイン描画関数 ---
 def render_report_generation_tab(can_use_report):
@@ -44,24 +60,21 @@ def render_report_generation_tab(can_use_report):
         df_hw = cached_load_hw_records() 
         quiz_master = cached_get_quiz_master()
         
-        # 🌟 設定シートから各種設定を動的に取得
         settings = robust_api_call(load_system_settings, fallback_value={})
         sys_branch = settings.get("メイン校舎名", "")
-        manager_name_from_settings = settings.get("教室長名", "") # 設定シートの教室長名
+        manager_name_from_settings = settings.get("教室長名", "")
         
-        # 🌟 管理者の名前（署名）を決定する処理
-        # 設定シートに名前があればそれを最優先し、無ければアカウント情報から取得する
         if manager_name_from_settings and manager_name_from_settings != "教室長":
             admin_name = manager_name_from_settings
         else:
             accounts_data = robust_api_call(get_all_accounts, fallback_value={})
-            admin_name = "教室長" # 見つからなかった場合のデフォルト値
+            admin_name = "教室長"
             
             for account_id, info in accounts_data.items():
                 if str(info.get('権限', '')).lower() == 'admin':
                     raw_name = str(info.get('講師名', info.get('名前', '教室長'))).strip()
-                    if ' ' in raw_name or ' ' in raw_name: # 半角・全角スペース対応
-                        split_name = raw_name.replace(' ', ' ').split(' ')
+                    if ' ' in raw_name or '\u3000' in raw_name:
+                        split_name = raw_name.replace('\u3000', ' ').split(' ')
                         admin_name = split_name[0]
                     else:
                         admin_name = raw_name
@@ -74,6 +87,14 @@ def render_report_generation_tab(can_use_report):
         df_all_logs['日時'] = pd.to_datetime(df_all_logs['日時'], format='mixed', errors='coerce')
         target_date = pd.to_datetime(selected_date).date()
         daily_logs = df_all_logs[df_all_logs['日時'].dt.date == target_date]
+        # 🌟 連続コマの自動生成行（報告書省略）をレポート対象から除外
+        daily_logs = _filter_out_continuous_skip(daily_logs)
+
+        if not df_all_quizzes.empty and "APIエラー発生" not in df_all_quizzes.columns and '日時' in df_all_quizzes.columns:
+            df_all_quizzes['日時'] = pd.to_datetime(df_all_quizzes['日時'], format='mixed', errors='coerce')
+            daily_quizzes = df_all_quizzes[df_all_quizzes['日時'].dt.date == target_date]
+        else:
+            daily_quizzes = pd.DataFrame()
 
     if daily_logs.empty:
         st.info(f"📅 {date_str} の授業記録はまだありません。")
@@ -95,9 +116,8 @@ def render_report_generation_tab(can_use_report):
             used_myetore = any("Myeトレ" in str(row.get("テキスト", "")) for _, row in student_classes_today.iterrows())
             
             has_quiz = False
-            if not df_all_quizzes.empty and "APIエラー発生" not in df_all_quizzes.columns:
-                df_all_quizzes['日時'] = pd.to_datetime(df_all_quizzes['日時'], format='mixed', errors='coerce')
-                student_quizzes = df_all_quizzes[(df_all_quizzes['名前'] == s_name) & (df_all_quizzes['日時'].dt.date == target_date)]
+            if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
+                student_quizzes = daily_quizzes[daily_quizzes['名前'] == s_name]
                 if not student_quizzes.empty:
                     has_quiz = True
                     
@@ -107,13 +127,13 @@ def render_report_generation_tab(can_use_report):
         if missing_url_students:
             st.error(f"🚨 **【答案確認URL 未添付アラート】** 以下の生徒は小テスト記録がないため、報告書に「答案確認URL」が表示されていません。\n\n**{', '.join(missing_url_students)}**")
 
-    # 🌟 動的に校舎のバケツ（分類用の箱）を用意
     branch_dict = {}
     if sys_branch:
-        for b in sys_branch.split(', '):
+        for b in str(sys_branch).split(','):
+            b = b.strip()
             if ':' in b:
-                b_name, pref = b.split(':')
-                branch_dict[pref.lower()] = b_name
+                b_name, pref = b.split(':', 1)
+                branch_dict[pref.strip().lower()] = b_name.strip()
                 
     data_buckets = {b_name: [] for b_name in branch_dict.values()}
     data_buckets["体験授業"] = []
@@ -215,9 +235,8 @@ def render_report_generation_tab(can_use_report):
                 drive_url_line = ""
                 quiz_results_list = []
                 
-                if not df_all_quizzes.empty:
-                    df_all_quizzes['日時'] = pd.to_datetime(df_all_quizzes['日時'], format='mixed', errors='coerce')
-                    student_quizzes = df_all_quizzes[(df_all_quizzes['名前'] == student_name) & (df_all_quizzes['日時'].dt.date == target_date)]
+                if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
+                    student_quizzes = daily_quizzes[daily_quizzes['名前'] == student_name]
                     if not student_quizzes.empty:
                         quiz_results_list = []
                         for _, row in student_quizzes.iterrows():
@@ -255,7 +274,6 @@ def render_report_generation_tab(can_use_report):
                 if quiz_results_list:
                     quiz_text = "\n・".join(quiz_results_list)
 
-                # 🌟 メールの署名部分に admin_name（教室長名）を動的に埋め込み
                 if bucket_name == "体験授業":
                     advices_block = f"🗣️ 【本日の輝いていた点】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
                     msgs_block = f"📢 【今後の課題・ご提案】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""

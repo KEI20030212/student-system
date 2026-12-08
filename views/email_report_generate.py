@@ -13,20 +13,36 @@ from utils.g_sheets import (
     get_sent_list,      
     update_sent_flag,
     get_student_master, 
-    load_system_settings # 🌟 動的に校舎を取得するため追加
+    load_system_settings
 )
 from utils.g_drive import get_or_create_student_folder
 from utils.api_guard import robust_api_call
 
 # --- キャッシュ関数群 ---
 def cached_get_all_logs():
-    return robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
+    df = robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
+    return df.copy() if not df.empty else df
 
 def cached_load_quiz_records():
-    return robust_api_call(load_quiz_records, fallback_value=pd.DataFrame())
+    df = robust_api_call(load_quiz_records, fallback_value=pd.DataFrame())
+    return df.copy() if not df.empty else df
 
 def cached_get_student_master():
-    return robust_api_call(get_student_master, fallback_value=pd.DataFrame())
+    df = robust_api_call(get_student_master, fallback_value=pd.DataFrame())
+    return df.copy() if not df.empty else df
+
+def _filter_out_continuous_skip(df):
+    """「出席（連続コマ・報告書省略）」の自動生成行をレポート対象から除外する"""
+    if df.empty:
+        return df
+    mask = pd.Series(False, index=df.index)
+    for col in ['出欠', '出欠状況']:
+        if col in df.columns:
+            mask |= df[col].astype(str).str.contains('報告書省略', na=False)
+    for col in ['授業アドバイス', 'アドバイス', '授業でのアドバイス']:
+        if col in df.columns:
+            mask |= df[col].astype(str).str.contains('報告書統合済み|報告書に統合', na=False)
+    return df[~mask]
 
 # --- 📧 メール送信のコア機能 ---
 def send_email_report(to_email, subject, body_text):
@@ -41,14 +57,12 @@ def send_email_report(to_email, subject, body_text):
         return False, "⚠️ 送信先のメールアドレスが正しくありません。"
 
     try:
-        # メールの組み立て
         msg = MIMEMultipart()
         msg['From'] = sender_email
         msg['To'] = to_email
         msg['Subject'] = subject
         msg.attach(MIMEText(body_text, 'plain', 'utf-8'))
 
-        # Gmailのサーバーを使って送信
         server = smtplib.SMTP('smtp.gmail.com', 587)
         server.starttls()
         server.login(sender_email, sender_password)
@@ -70,7 +84,7 @@ def render_email_report_tab(can_use_report):
     with st.spinner(f"{date_str} の全データを解析中..."):
         df_all_logs = cached_get_all_logs()
         df_all_quizzes = cached_load_quiz_records()
-        df_students = cached_get_student_master() # 生徒マスタ（メアド取得用）
+        df_students = cached_get_student_master()
 
         if df_all_logs.empty or "APIエラー発生" in df_all_logs.columns:
             st.error("授業記録データの取得に失敗しました。")
@@ -79,6 +93,14 @@ def render_email_report_tab(can_use_report):
         df_all_logs['日時'] = pd.to_datetime(df_all_logs['日時'], format='mixed', errors='coerce')
         target_date = pd.to_datetime(selected_date).date()
         daily_logs = df_all_logs[df_all_logs['日時'].dt.date == target_date]
+        # 🌟 連続コマの自動生成行（報告書省略）をレポート対象から除外
+        daily_logs = _filter_out_continuous_skip(daily_logs)
+
+        if not df_all_quizzes.empty and "APIエラー発生" not in df_all_quizzes.columns and '日時' in df_all_quizzes.columns:
+            df_all_quizzes['日時'] = pd.to_datetime(df_all_quizzes['日時'], format='mixed', errors='coerce')
+            daily_quizzes = df_all_quizzes[df_all_quizzes['日時'].dt.date == target_date]
+        else:
+            daily_quizzes = pd.DataFrame()
 
     if daily_logs.empty:
         st.info(f"📅 {date_str} の授業記録はまだありません。")
@@ -90,18 +112,17 @@ def render_email_report_tab(can_use_report):
 
     target_students = daily_logs[[id_col, name_col]].drop_duplicates().to_dict('records')
 
-    # 🌟 NEW: 設定シートから校舎辞書を動的に構築
     settings = robust_api_call(load_system_settings, fallback_value={})
     sys_branch = settings.get("メイン校舎名", "")
     
     branch_dict = {}
     if sys_branch:
-        for b in sys_branch.split(', '):
+        for b in str(sys_branch).split(','):
+            b = b.strip()
             if ':' in b:
-                b_name, pref = b.split(':')
-                branch_dict[pref.lower()] = b_name
+                b_name, pref = b.split(':', 1)
+                branch_dict[pref.strip().lower()] = b_name.strip()
                 
-    # 動的にバケツ（分類用の箱）を用意
     data_buckets = {b_name: [] for b_name in branch_dict.values()}
     data_buckets["体験授業"] = []
     data_buckets["その他"] = []
@@ -138,7 +159,6 @@ def render_email_report_tab(can_use_report):
                 student_id = student_info.get(id_col, "未設定")
                 student_name = student_info.get(name_col, "不明")
 
-                # --- メールアドレスの取得 ---
                 parent_email = ""
                 if not df_students.empty and '生徒ID' in df_students.columns:
                     target_row = df_students[df_students['生徒ID'].astype(str) == str(student_id)]
@@ -201,9 +221,8 @@ def render_email_report_tab(can_use_report):
                 drive_url_line = ""
                 quiz_results_list = []
                 
-                if not df_all_quizzes.empty:
-                    df_all_quizzes['日時'] = pd.to_datetime(df_all_quizzes['日時'], format='mixed', errors='coerce')
-                    student_quizzes = df_all_quizzes[(df_all_quizzes['名前'] == student_name) & (df_all_quizzes['日時'].dt.date == target_date)]
+                if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
+                    student_quizzes = daily_quizzes[daily_quizzes['名前'] == student_name]
                     if not student_quizzes.empty:
                         quiz_results_list = [f"【{row.get('テキスト', '不明')} {row.get('単元', '不明')}】: {row.get('点数', '不明')}点" for _, row in student_quizzes.iterrows()]
                         folder_id = robust_api_call(get_or_create_student_folder, student_id, student_name, fallback_value=None)
@@ -213,7 +232,6 @@ def render_email_report_tab(can_use_report):
                 if is_myetore_used: quiz_results_list.append("Myeトレの該当範囲をご確認ください")
                 if quiz_results_list: quiz_text = "\n・".join(quiz_results_list)
 
-                # メール用の件名と本文
                 email_subject = f"【授業報告】{date_str} {student_name} 様の学習レポート"
                 
                 if bucket_name == "体験授業":
@@ -234,8 +252,6 @@ def render_email_report_tab(can_use_report):
                 label_suffix = " ［✅ 送信完了］" if check_val else ""
                 with c_exp:
                     with st.expander(f"👤 {student_name} {label_suffix}", expanded=not check_val):
-                        
-                        # 宛先と内容のプレビュー確認エリア
                         col_mail, col_btn = st.columns([3, 1])
                         
                         with col_mail:
