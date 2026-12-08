@@ -23,12 +23,30 @@ from utils.pdf_generator import generate_payslip_pdf
 def cached_get_all_logs():
     return robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
 
+def _parse_branches(sys_branch):
+    """設定文字列から {プレフィックス: 校舎名} と校舎名リストを安全に構築する"""
+    branch_dict = {}
+    branches = []
+    if sys_branch:
+        for b in str(sys_branch).split(','):
+            b = b.strip()
+            if ':' in b:
+                b_name, pref = b.split(':', 1)
+                b_name = b_name.strip()
+                pref = pref.strip().lower()
+                if b_name and pref:
+                    branch_dict[pref] = b_name
+                    if b_name not in branches:
+                        branches.append(b_name)
+    if not branches:
+        branches = ["その他"]
+    return branch_dict, branches
+
 @st.cache_data(ttl=3600, show_spinner="☁️ 講師マスタを読み込み中...")
 def fetch_instructor_master_cached():
     df = robust_api_call(load_instructor_master, fallback_value=pd.DataFrame())
     settings = robust_api_call(load_system_settings, fallback_value={})
-    sys_branch = settings.get("メイン校舎名", "")
-    branches = [b.split(':')[0] for b in sys_branch.split(', ')] if sys_branch else ["その他"]
+    _, branches = _parse_branches(settings.get("メイン校舎名", ""))
     
     default_cols = ["講師名", "1:1単価", "1:2単価", "1:3単価", "役職手当"]
     for b in branches:
@@ -53,16 +71,26 @@ def _count_koma_by_type(df_teacher):
     koma_12 = 0
     koma_13 = 0
 
-    for (_, _), grp in df_teacher.groupby(['日付', '授業コマ']):
-        # 欠席以外の出席行を抽出
+    df_work = df_teacher.copy()
+    if '授業コマ' not in df_work.columns:
+        df_work['授業コマ'] = ""
+    else:
+        df_work['授業コマ'] = df_work['授業コマ'].fillna("").astype(str)
+
+    for (_, _), grp in df_work.groupby(['日付', '授業コマ'], dropna=False):
         if '出欠' in grp.columns:
             att_grp = grp[~grp['出欠'].astype(str).str.contains('欠席', na=False)]
         else:
             att_grp = grp
 
-        attendee_count = att_grp['生徒名'].nunique() if '生徒名' in att_grp.columns else len(att_grp)
+        if '生徒名' in att_grp.columns:
+            s_col = att_grp['生徒名']
+            if isinstance(s_col, pd.DataFrame):
+                s_col = s_col.iloc[:, 0]
+            attendee_count = int(s_col.nunique())
+        else:
+            attendee_count = len(att_grp)
 
-        # 記録されている授業形態（1:1 / 1:2 / 1:3 / 1:1(Q) など）から最大人数を取得
         recorded_nums = []
         if '授業形態' in grp.columns:
             for val in grp['授業形態'].astype(str):
@@ -71,7 +99,6 @@ def _count_koma_by_type(df_teacher):
                     recorded_nums.append(int(m.group(1)))
         recorded_max = max(recorded_nums) if recorded_nums else 0
 
-        # 出席生徒のユニーク数と記録上の形態の大きい方を採用（上限3）
         effective_n = min(3, max(attendee_count, recorded_max))
         if effective_n == 1:
             koma_11 += 1
@@ -97,8 +124,11 @@ def render_salary_dashboard_page():
     month_options = ["データなし"]
     
     if not df_all.empty and "APIエラー発生" not in df_all.columns and '日時' in df_all.columns:
-        name_col = '名前' if '名前' in df_all.columns else '生徒名'
-        df_all = df_all.rename(columns={name_col: '生徒名'})
+        # 🌟 「名前」と「生徒名」の両方が存在しても列が重複しないように正規化
+        if '名前' in df_all.columns and '生徒名' not in df_all.columns:
+            df_all = df_all.rename(columns={'名前': '生徒名'})
+        elif '名前' in df_all.columns and '生徒名' in df_all.columns:
+            df_all['生徒名'] = df_all['生徒名'].replace('', pd.NA).fillna(df_all['名前'])
         
         df_all['日時'] = pd.to_datetime(df_all['日時'], format='mixed', errors='coerce')
         df_all = df_all.dropna(subset=['日時'])
@@ -124,22 +154,11 @@ def render_salary_dashboard_page():
     tab_calc, tab_master = st.tabs(["📊 給与計算・明細発行", "👨‍🏫 講師単価・設定変更"])
 
     settings = robust_api_call(load_system_settings, fallback_value={})
-    sys_branch = settings.get("メイン校舎名", "")
-    branch_dict = {}
-    branches = []
-    if sys_branch:
-        for b in sys_branch.split(', '):
-            if ':' in b:
-                b_name, pref = b.split(':')
-                branch_dict[pref.lower()] = b_name
-                branches.append(b_name)
-    
-    if not branches:
-        branches = ["その他"]
+    branch_dict, branches = _parse_branches(settings.get("メイン校舎名", ""))
 
     with tab_calc:
         if df_all.empty or selected_month == "データなし":
-            st.info("集計対象のデータがありません。")
+            st.info("集計対象のデータがありません。（右上の「🔄 給与データを最新に更新」をお試しください）")
         else:
             df_month = df_all[df_all['年月'] == selected_month].copy()
             
@@ -148,7 +167,8 @@ def render_salary_dashboard_page():
                 
             def get_branch(sid):
                 sid = str(sid).strip().lower()
-                if sid == "trial": return "体験授業"
+                if sid == "trial":
+                    return "体験授業"
                 for pref, b_name in branch_dict.items():
                     if sid.startswith(pref):
                         return b_name
@@ -167,14 +187,21 @@ def render_salary_dashboard_page():
 
             valid_teachers = [t for t in df_month_exploded['担当講師'].unique() if t not in ["未入力", "", "nan", "None"]]
             
+            # 🌟 設定校舎に加え、「体験授業」「その他」にデータがあれば自動で集計対象に含める
+            calc_branches = list(branches)
+            for extra_b in ["体験授業", "その他"]:
+                if (df_month_exploded['校舎'] == extra_b).any() and extra_b not in calc_branches:
+                    calc_branches.append(extra_b)
+
             summary_list = []
             
-            for branch in branches:
+            for branch in calc_branches:
                 df_branch = df_month_exploded[df_month_exploded['校舎'] == branch].copy()
                 
                 for teacher in valid_teachers:
                     df_teacher = df_branch[df_branch['担当講師'] == teacher].copy()
-                    if df_teacher.empty: continue
+                    if df_teacher.empty:
+                        continue
                     
                     df_teacher['日付'] = df_teacher['日時'].dt.date
 
@@ -184,18 +211,18 @@ def render_salary_dashboard_page():
                     else:
                         t_row = t_row_df.iloc[0]
                         def safe_int(val, d=0):
-                            try: return int(float(val)) if not pd.isna(val) and val != "" else d
-                            except: return d
+                            try:
+                                return int(float(val)) if not pd.isna(val) and val != "" else d
+                            except Exception:
+                                return d
                         p11 = safe_int(t_row.get('1:1単価', 1500), 1500)
                         p12 = safe_int(t_row.get('1:2単価', 1800), 1800)
                         p13 = safe_int(t_row.get('1:3単価', 2000), 2000)
                         
                         trans_key = f"交通費_{branch}"
                         trans = safe_int(t_row.get(trans_key, t_row.get('交通費', 0)), 0)
-                        
                         allowance = safe_int(t_row.get('役職手当', 0), 0)
 
-                    # 🌟 連続コマ＆途中合流対応の正確なコマ集計
                     koma_11, koma_12, koma_13 = _count_koma_by_type(df_teacher)
 
                     total_koma = koma_11 + koma_12 + koma_13
@@ -230,11 +257,11 @@ def render_salary_dashboard_page():
                 df_summary = pd.DataFrame(summary_list)
                 st.subheader(f"📊 {selected_month} の給与一覧")
                 
-                b_tabs = st.tabs([f"🏫 {b}" for b in branches] + ["🏢 全体データ(合算)"])
+                b_tabs = st.tabs([f"🏫 {b}" for b in calc_branches] + ["🏢 全体データ(合算)"])
                 
                 display_cols = [c for c in df_summary.columns if not c.startswith("単価_")]
                 
-                for i, b in enumerate(branches):
+                for i, b in enumerate(calc_branches):
                     with b_tabs[i]:
                         df_b = df_summary[df_summary["🏫 校舎"] == b][display_cols]
                         st.dataframe(df_b, hide_index=True, use_container_width=True)
@@ -245,10 +272,12 @@ def render_salary_dashboard_page():
                         "授業給 (円)": "sum", "出勤日数": "sum", "交通費合計 (円)": "sum", "💰 最終支給額 (円)": "sum"
                     })
                     
-                    allowance_dict = df_instructors.set_index("講師名")["役職手当"].to_dict()
+                    allowance_dict = df_instructors.set_index("講師名")["役職手当"].to_dict() if not df_instructors.empty else {}
                     def get_allowance(name):
-                        try: return int(float(allowance_dict.get(name, 0)))
-                        except: return 0
+                        try:
+                            return int(float(allowance_dict.get(name, 0)))
+                        except Exception:
+                            return 0
                         
                     df_total_disp["役職手当 (円)"] = df_total_disp["👨‍🏫 担当講師"].apply(get_allowance)
                     df_total_disp["💰 最終支給額 (円)"] = df_total_disp["授業給 (円)"] + df_total_disp["交通費合計 (円)"] + df_total_disp["役職手当 (円)"]
@@ -297,8 +326,18 @@ def render_salary_dashboard_page():
                     if st.button(f"🚀 {selected_month} の給与を公開する", use_container_width=True):
                         with st.spinner("送信中..."):
                             success = robust_api_call(publish_salary_data, selected_month, df_summary[display_cols], fallback_value=False)
-                            if success: st.success("✅ 公開しました！")
-                            else: st.error("⚠️ 送信に失敗しました。")
+                            if success:
+                                st.success("✅ 公開しました！")
+                            else:
+                                st.error("⚠️ 送信に失敗しました。")
+            else:
+                st.warning(
+                    f"⚠️ {selected_month} の集計対象データが見つかりませんでした。\n\n"
+                    f"・対象月のログ件数: **{len(df_month)}件**\n"
+                    f"・有効な担当講師: **{len(valid_teachers)}名**\n"
+                    f"・設定されている校舎: **{branches}**\n"
+                    f"・ログから判定された校舎: **{df_month['校舎'].unique().tolist()}**"
+                )
 
     with tab_master:
         st.subheader("⚙️ 講師マスタの設定変更")
