@@ -110,8 +110,36 @@ def _format_jst_time(iso_str):
     except Exception:
         return ""
 
+def _normalize_name(name):
+    """全角・半角スペースを除去して氏名比較用文字列を作る"""
+    return re.sub(r'[\s\u3000]+', '', str(name).strip())
+
+def _find_folder_by_student_name(student_name, folder_map):
+    """授業ログがない生徒（自習のみ）のため、キャッシュ済みフォルダ一覧から生徒名でフォルダIDとIDを逆引きする"""
+    target_norm = _normalize_name(student_name)
+    if not target_norm:
+        return None, "自習"
+    by_name = folder_map.get("by_name", {})
+    for fname, fid in by_name.items():
+        if "_" in fname:
+            sid_part, name_part = fname.split("_", 1)
+            if _normalize_name(name_part) == target_norm:
+                return fid, sid_part.strip()
+        elif _normalize_name(fname) == target_norm:
+            return fid, "自習"
+    return None, "自習"
+
+def _get_quiz_mode_label(row):
+    """小テスト行から「実施形態」列の値（自習・1コマ目など）を取得する"""
+    for col in ['実施形態', '実施タイミング', '実施コマ']:
+        if col in row.index:
+            val = str(row.get(col, '')).strip()
+            if val and val.lower() != 'nan':
+                return val
+    return ""
+
 def _format_quiz_summary_list(student_quizzes, quiz_master):
-    """小テスト記録のDataFrameから「【テキスト 単元】: 点数/満点」のリストを生成する"""
+    """小テスト記録のDataFrameから「【テキスト 単元】 点数/満点（実施形態）」のリストを生成する"""
     results = []
     if student_quizzes.empty:
         return results
@@ -119,6 +147,7 @@ def _format_quiz_summary_list(student_quizzes, quiz_master):
         t_name = str(row.get('テキスト', '不明')).strip()
         chap_raw = row.get('単元', '不明')
         score = row.get('点数', '不明')
+        mode_str = _get_quiz_mode_label(row)
         try:
             chap = str(int(float(chap_raw)))
         except Exception:
@@ -132,7 +161,8 @@ def _format_quiz_summary_list(student_quizzes, quiz_master):
                 break
         if isinstance(full_marks, float) and full_marks.is_integer():
             full_marks = int(full_marks)
-        results.append(f"【{t_name} {chap}】 {score}/{full_marks}点")
+        mode_tag = f"（{mode_str}）" if "自習" in mode_str else ""
+        results.append(f"【{t_name} {chap}】 {score}/{full_marks}点{mode_tag}")
     return results
 
 def _render_photo_card(f_info, thumb_map, key_prefix):
@@ -219,39 +249,43 @@ def render_report_generation_tab(can_use_report):
         folder_map = robust_api_call(get_all_student_folders_map, fallback_value={"by_name": {}, "by_id": {}})
         daily_files_by_folder = robust_api_call(get_daily_uploaded_files_by_folder, date_str, fallback_value={})
 
-    if daily_logs.empty:
-        st.info(f"📅 {date_str} の授業記録はまだありません。")
-        # 授業記録がなくても当日写真が上がっていれば警告を出す
-        if can_use_report and daily_files_by_folder:
-            stray_names = [folder_map["by_id"].get(fid, fid) for fid in daily_files_by_folder.keys()]
-            st.warning(f"⚠️ 授業記録はまだありませんが、以下のフォルダに本日の写真が保存されています：**{', '.join(stray_names)}**")
+    if daily_logs.empty and daily_quizzes.empty and not daily_files_by_folder:
+        st.info(f"📅 {date_str} の授業記録・小テスト記録はまだありません。")
         return
 
-    sent_id_list = robust_api_call(get_sent_list, date_str, fallback_value=[])
-    id_col = '生徒ID' if '生徒ID' in daily_logs.columns else None
-    name_col = '名前' if '名前' in daily_logs.columns else '生徒名'
+    id_col = '生徒ID' if (not daily_logs.empty and '生徒ID' in daily_logs.columns) else None
+    name_col = '名前' if (not daily_logs.empty and '名前' in daily_logs.columns) else '生徒名'
 
-    target_students = daily_logs[[id_col, name_col]].drop_duplicates().to_dict('records')
+    target_students = (
+        daily_logs[[id_col, name_col]].drop_duplicates().to_dict('records')
+        if not daily_logs.empty else []
+    )
 
     # ==========================================================
-    # 📸 当日答案写真の自動照合（保存漏れ・枚数超過・別生徒フォルダ誤保存）
+    # 📸 当日答案写真の自動照合（授業実施＋授業外の自習実施＋誤保存）
     # ==========================================================
-    audit_map = {}          # student_id(str) -> audit dict
-    today_folder_ids = set()
+    audit_map = {}          # student_id(str) -> audit dict（授業あり生徒）
+    extra_quiz_audits = []  # 授業ログなし＋小テスト記録あり（自習等）の生徒
+    expected_folder_ids = set()
+    lesson_student_names_norm = set()
+
     missing_photo_items = []
     excess_photo_items = []
     no_quiz_students = []
     ok_count = 0
+    self_study_ok_count = 0
 
+    # 1. 本日授業がある生徒を照合
     for s in target_students:
         s_name = str(s.get(name_col, "不明")).strip()
         s_id = str(s.get(id_col, "未設定")).strip()
+        lesson_student_names_norm.add(_normalize_name(s_name))
 
         student_classes_today = daily_logs[daily_logs[id_col].astype(str) == s_id]
         used_myetore = any("Myeトレ" in str(row.get("テキスト", "")) for _, row in student_classes_today.iterrows())
 
         if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
-            student_quizzes = daily_quizzes[daily_quizzes['名前'] == s_name]
+            student_quizzes = daily_quizzes[daily_quizzes['名前'].apply(_normalize_name) == _normalize_name(s_name)]
         else:
             student_quizzes = pd.DataFrame()
 
@@ -260,7 +294,7 @@ def render_report_generation_tab(can_use_report):
 
         folder_id = resolve_student_folder_id(s_id, s_name, folder_map)
         if folder_id:
-            today_folder_ids.add(folder_id)
+            expected_folder_ids.add(folder_id)
         drive_files = daily_files_by_folder.get(folder_id, []) if folder_id else []
         drive_count = len(drive_files)
 
@@ -288,13 +322,63 @@ def render_report_generation_tab(can_use_report):
             "drive_files": drive_files,
             "drive_count": drive_count,
             "used_myetore": used_myetore,
+            "is_self_study_only": False,
+            "mode_label": "授業",
             "status": status
         }
 
-    # 🌟 本日授業ログにいない生徒のフォルダへ写真が保存されていないか検知（取り違えの最重要アラート）
+    # 2. 🌟 本日授業ログはないが、小テスト記録がある生徒（実施形態＝自習など）を照合
+    if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
+        seen_extra_norms = set()
+        for raw_q_name in daily_quizzes['名前'].dropna().unique():
+            q_name = str(raw_q_name).strip()
+            q_norm = _normalize_name(q_name)
+            if not q_norm or q_norm in lesson_student_names_norm or q_norm in seen_extra_norms:
+                continue
+            seen_extra_norms.add(q_norm)
+
+            student_quizzes = daily_quizzes[daily_quizzes['名前'].apply(_normalize_name) == q_norm]
+            quiz_count = len(student_quizzes)
+            quiz_summary = _format_quiz_summary_list(student_quizzes, quiz_master)
+
+            modes = [_get_quiz_mode_label(r) for _, r in student_quizzes.iterrows()]
+            is_self_study = any("自習" in m for m in modes)
+            mode_label = "自習" if is_self_study else (modes[0] if modes and modes[0] else "授業外小テスト")
+
+            folder_id, resolved_sid = _find_folder_by_student_name(q_name, folder_map)
+            if folder_id:
+                expected_folder_ids.add(folder_id)
+            drive_files = daily_files_by_folder.get(folder_id, []) if folder_id else []
+            drive_count = len(drive_files)
+
+            if quiz_count > drive_count:
+                status = "missing"
+                missing_photo_items.append(f"{q_name}（{mode_label}：記録{quiz_count}件 / 写真{drive_count}枚）")
+            elif drive_count > quiz_count:
+                status = "excess"
+                excess_photo_items.append(f"{q_name}（{mode_label}：記録{quiz_count}件 / 写真{drive_count}枚）")
+            else:
+                status = "ok"
+                self_study_ok_count += 1
+
+            extra_quiz_audits.append({
+                "student_id": resolved_sid,
+                "student_name": q_name,
+                "folder_id": folder_id,
+                "quiz_count": quiz_count,
+                "quiz_summary": quiz_summary,
+                "drive_files": drive_files,
+                "drive_count": drive_count,
+                "used_myetore": False,
+                "is_self_study_only": True,
+                "mode_label": mode_label,
+                "status": status
+            })
+
+    # 3. 🌟 本日授業ログも小テスト記録（自習含む）もないフォルダへの保存だけを「誤保存疑い」として検知
     stray_uploads = []
     for fid, flist in daily_files_by_folder.items():
-        if fid not in today_folder_ids and flist:
+        if fid not in expected_folder_ids and flist:
             stray_uploads.append({
                 "folder_id": fid,
                 "folder_name": folder_map.get("by_id", {}).get(fid, fid),
@@ -316,7 +400,7 @@ def render_report_generation_tab(can_use_report):
             if stray_uploads:
                 stray_labels = [f"{x['folder_name']}（{len(x['files'])}枚）" for x in stray_uploads]
                 st.error(
-                    f"🚨 **【重大・取り違え疑い】本日授業記録がない生徒のフォルダに写真が保存されています！**\n\n"
+                    f"🚨 **【重大・取り違え／点数入力漏れ疑い】本日の授業記録も小テスト記録（自習含む）もない生徒のフォルダに写真が保存されています！**\n\n"
                     f"**{'、'.join(stray_labels)}**"
                 )
             if missing_photo_items:
@@ -330,20 +414,27 @@ def render_report_generation_tab(can_use_report):
                     f"**{'、'.join(excess_photo_items)}**"
                 )
             if not has_critical:
-                if ok_count > 0:
-                    st.success(f"✅ 本日の小テスト答案は全員分そろっています（枚数一致：{ok_count}名 ／ 誤保存なし）。下のサムネイルで氏名の最終確認を行ってください。")
+                total_ok = ok_count + self_study_ok_count
+                if total_ok > 0:
+                    detail_parts = []
+                    if ok_count > 0:
+                        detail_parts.append(f"授業：{ok_count}名")
+                    if self_study_ok_count > 0:
+                        detail_parts.append(f"自習等：{self_study_ok_count}名")
+                    st.success(f"✅ 本日の小テスト答案は全員分そろっています（枚数一致：{' / '.join(detail_parts)} ／ 誤保存なし）。下のサムネイルで氏名の最終確認を行ってください。")
                 else:
                     st.info("ℹ️ 本日の小テスト実施・写真アップロードはまだありません。")
 
             if no_quiz_students:
-                st.caption(f"💡 小テスト記録なし（答案確認URL未添付）：{', '.join(no_quiz_students)}")
+                st.caption(f"💡 授業あり・小テスト記録なし（答案確認URL未添付）：{', '.join(no_quiz_students)}")
 
-            # 🌟 サムネイル一括確認エリア（アップロード済みファイルがある場合のみ並列取得）
+            # 🌟 サムネイル一括確認エリア（授業＋自習＋誤保存すべてを1回で並列取得）
+            all_audits = list(audit_map.values()) + extra_quiz_audits
             all_files_for_thumb = []
             for st_item in stray_uploads:
                 for f in st_item["files"]:
                     all_files_for_thumb.append((f["id"], f.get("thumbnailLink", "")))
-            for aud in audit_map.values():
+            for aud in all_audits:
                 for f in aud["drive_files"]:
                     all_files_for_thumb.append((f["id"], f.get("thumbnailLink", "")))
 
@@ -355,19 +446,21 @@ def render_report_generation_tab(can_use_report):
                 ):
                     thumb_map = fetch_thumbnails_batch(tuple(all_files_for_thumb), size=500)
 
-                    # 1. まず授業外フォルダ誤保存を最上部に表示
+                    # 1. まず記録なしフォルダへの保存を最上部に表示
                     for st_idx, st_item in enumerate(stray_uploads):
-                        st.markdown(f"##### 🚨 授業外フォルダ誤保存疑い：`{st_item['folder_name']}` （{len(st_item['files'])}枚）")
+                        st.markdown(f"##### 🚨 記録なしフォルダへの保存（取り違え・入力漏れ疑い）：`{st_item['folder_name']}` （{len(st_item['files'])}枚）")
                         cols = st.columns(min(4, max(1, len(st_item['files']))))
                         for f_idx, f_info in enumerate(st_item['files']):
                             with cols[f_idx % len(cols)]:
                                 _render_photo_card(f_info, thumb_map, f"stray_{st_idx}_{f_idx}")
                         st.divider()
 
-                    # 2. 当日生徒を「異常あり（超過→漏れ）→ 正常」の順で並べて一覧表示
+                    # 2. 当日生徒（授業＆自習）を「異常あり（超過→漏れ）→ 正常（授業→自習）」順で一覧表示
                     priority_order = {"excess": 0, "missing": 1, "ok": 2, "myetore": 3, "no_quiz": 4}
-                    students_with_photos = [a for a in audit_map.values() if a["drive_count"] > 0]
-                    students_with_photos.sort(key=lambda x: (priority_order.get(x["status"], 9), x["student_name"]))
+                    students_with_photos = [a for a in all_audits if a["drive_count"] > 0]
+                    students_with_photos.sort(
+                        key=lambda x: (priority_order.get(x["status"], 9), 1 if x["is_self_study_only"] else 0, x["student_name"])
+                    )
 
                     for a_idx, aud in enumerate(students_with_photos):
                         if aud["status"] == "excess":
@@ -377,8 +470,9 @@ def render_report_generation_tab(can_use_report):
                         else:
                             badge = f"✅ 一致（{aud['drive_count']}/{aud['quiz_count']}枚）"
 
+                        mode_badge = f" ［📚 {aud['mode_label']}のみ］" if aud["is_self_study_only"] else ""
                         quiz_line = " ／ ".join(aud["quiz_summary"]) if aud["quiz_summary"] else "小テスト記録なし"
-                        st.markdown(f"**👤 {aud['student_name']}（ID: {aud['student_id']}）** {badge}  \n📝 {quiz_line}")
+                        st.markdown(f"**👤 {aud['student_name']}（ID: {aud['student_id']}）**{mode_badge} {badge}  \n📝 {quiz_line}")
 
                         flist = aud["drive_files"]
                         cols = st.columns(min(4, max(1, len(flist))))
@@ -387,6 +481,12 @@ def render_report_generation_tab(can_use_report):
                                 _render_photo_card(f_info, thumb_map, f"stu_{a_idx}_{f_idx}")
                         if a_idx < len(students_with_photos) - 1:
                             st.divider()
+
+    if daily_logs.empty:
+        st.info(f"📅 {date_str} の授業記録はまだありません（自習等の小テスト確認のみ表示しています）。")
+        return
+
+    sent_id_list = robust_api_call(get_sent_list, date_str, fallback_value=[])
 
     # ==========================================================
     # 🏫 校舎別 LINEレポート生成エリア
@@ -502,7 +602,7 @@ def render_report_generation_tab(can_use_report):
                 quiz_results_list = []
                 
                 if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
-                    student_quizzes = daily_quizzes[daily_quizzes['名前'] == student_name]
+                    student_quizzes = daily_quizzes[daily_quizzes['名前'].apply(_normalize_name) == _normalize_name(student_name)]
                     if not student_quizzes.empty:
                         quiz_results_list = []
                         for _, row in student_quizzes.iterrows():
@@ -528,7 +628,6 @@ def render_report_generation_tab(can_use_report):
                                 
                             quiz_results_list.append(f"【{t_name} {chap}】: {score}/{full_marks}点")
 
-                        # 🌟 キャッシュ済みフォルダIDを利用（個別API呼び出し不要で高速）
                         folder_id = aud.get("folder_id")
                         if folder_id:
                             drive_url_line = f"📂 【本日の答案確認URL】\nhttps://drive.google.com/drive/folders/{folder_id}\n\n"
@@ -557,7 +656,6 @@ def render_report_generation_tab(can_use_report):
                     robust_api_call(update_sent_flag, date_str, student_id, check_val)
                     st.rerun()
 
-                # 見出し用の答案チェックバッジ
                 st_status = aud.get("status", "")
                 if st_status == "missing":
                     photo_badge = f" ［🚨 写真不足 {aud.get('drive_count', 0)}/{aud.get('quiz_count', 0)}］"
