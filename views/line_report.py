@@ -11,28 +11,25 @@ def render_line_report_page():
         st.header("📱 LINE用 授業報告レポート管理")
     with col_r:
         if st.button("🔄 データを更新", use_container_width=True):
-            st.cache_data.clear() 
-            st.rerun()            
-    
+            get_all_logs.clear()
+            load_parent_reply_data.clear()
+            st.rerun()
+
     user_role = st.session_state.get('role', '')
-    
+
+    # 既存権限はそのまま維持（自動送信・写真チェック・メール・返信機能）
     can_use_report = user_role in ['admin', 'owner', 'am', 'head_teacher']
     can_use_reply = user_role in ['admin', 'owner', 'am']
 
-    if not can_use_report and not can_use_reply:
-        st.error("🔒 このページへのアクセス権限がありません。管理者または教室長（社員）のみ利用可能です。")
-        st.stop()
-
     if can_use_reply:
-        # 🌟 修正：タブを「4つ」に増やしました！
         main_tab1, main_tab2, main_tab3, main_tab4, main_tab5 = st.tabs([
             "📱 LINEレポート一括生成",
             "📧 メール送信用レポート生成",
-            "💬 保護者返信・ファン化度記録", 
+            "💬 保護者返信・ファン化度記録",
             "📂 過去の返信アーカイブ",
-            "🖼️ 月末ビジュアルレポート生成" # 👈 これが新しい機能です！
+            "🖼️ 月末ビジュアルレポート生成"
         ])
-        
+
         with main_tab1:
             render_report_generation_tab(can_use_report)
         with main_tab2:
@@ -44,4 +41,5 @@ def render_line_report_page():
         with main_tab5:
             render_monthly_visual_report_tab()
     else:
+        # head_teacher は従来どおり全操作可 / 一般講師は閲覧（テキスト表示）のみ
         render_report_generation_tab(can_use_report)
