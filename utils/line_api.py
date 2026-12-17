@@ -115,3 +115,54 @@ def send_line_push_message(branch_name, line_user_ids, message_text):
         return False, "❌ LINE送信失敗: " + " / ".join(failed_details)
 
     return True, f"✅ {branch_name}の公式LINEから送信完了（{sent_count}宛先）"
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_line_message_quota(branch_name: str) -> dict:
+    """指定校舎の今月のLINE送信上限・送信済み通数・残り通数を取得する"""
+    try:
+        tokens = st.secrets.get("LINE_TOKENS", {})
+        token = str(tokens.get(branch_name, "")).strip()
+    except Exception:
+        token = ""
+
+    if not token:
+        return {"ok": False, "error": "Secrets未設定"}
+
+    headers = {"Authorization": f"Bearer {token}"}
+
+    try:
+        res_quota = requests.get(
+            "https://api.line.me/v2/bot/message/quota",
+            headers=headers,
+            timeout=10,
+        )
+        res_usage = requests.get(
+            "https://api.line.me/v2/bot/message/quota/consumption",
+            headers=headers,
+            timeout=10,
+        )
+
+        if res_quota.status_code != 200 or res_usage.status_code != 200:
+            return {
+                "ok": False,
+                "error": f"APIエラー (quota:{res_quota.status_code}, usage:{res_usage.status_code})",
+            }
+
+        quota_data = res_quota.json()
+        usage_data = res_usage.json()
+
+        quota_type = quota_data.get("type", "limited")
+        limit = int(quota_data["value"]) if quota_type == "limited" and "value" in quota_data else None
+        used = int(usage_data.get("totalUsage", 0))
+        remaining = max(limit - used, 0) if limit is not None else None
+
+        return {
+            "ok": True,
+            "type": quota_type,
+            "limit": limit,
+            "used": used,
+            "remaining": remaining,
+        }
+    except requests.RequestException:
+        return {"ok": False, "error": "LINE APIへの通信に失敗"}
