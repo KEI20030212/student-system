@@ -1,7 +1,8 @@
 # utils/report_guard.py
 """
-授業報告書の品質ガード・テンプレート処理・保護者向け表現変換モジュール（フェーズ1）
-- 案A（2枠テンプレート初期入力）と将来の案B（枠分割）の両方で共通利用可能
+授業報告書の品質ガード・テンプレート処理・保護者向け表現変換モジュール（フェーズ1・案A確定版）
+- 2枠テンプレート初期入力 ＋ 保存時の見出し自動削除（出力2）
+- 入力欄ごとの警告分離（各入力欄のすぐ上に警告を表示可能）
 - 必須ブロックなし（すべて警告＋確認チェックで保存可）
 - 既存の授業記録スプレッドシート（24列 A〜X）と完全互換
 """
@@ -19,7 +20,7 @@ REPORT_HEADING_TRIAL_ADVICE = "🗣️ 【本日の輝いていた点】"
 REPORT_HEADING_TRIAL_PARENT = "📢 【今後の課題・ご提案】"
 
 # ==========================================================
-# 2. 入力テンプレート定義（S評価ログ分析ベース・案A用）
+# 2. 入力テンプレート定義（S評価ログ分析ベース・案A確定）
 # ==========================================================
 ADVICE_HEADER_TOPIC = "【本日扱った内容と課題】"
 ADVICE_HEADER_TIP = "【具体的な解き方・覚え方のコツ】"
@@ -166,7 +167,7 @@ def get_parent_care_note(student_df: pd.DataFrame, student_id: str = "", student
 
 
 # ==========================================================
-# 5. テンプレート抽出・見出し自動削除（出力2）・枠結合（案B用）
+# 5. テンプレート抽出・見出し自動削除（出力2）
 # ==========================================================
 def extract_template_sections(text: str, headers: list[str]) -> dict[str, str]:
     """テンプレート内の各【...】見出しに紐づく本文を辞書で返す"""
@@ -181,7 +182,6 @@ def extract_template_sections(text: str, headers: list[str]) -> dict[str, str]:
         next_positions = [raw.find(nh, start) for nh in headers[idx + 1:] if raw.find(nh, start) != -1]
         end = min(next_positions) if next_positions else len(raw)
         body = raw[start:end].strip()
-        # 見出しの直後に「：」「:」だけ書かれたケースを除去
         body = re.sub(r"^[:：]\s*", "", body).strip()
         sections[h] = body
     return sections
@@ -204,14 +204,11 @@ def strip_template_headers(text: str, headers: list[str]) -> str:
         if not stripped:
             continue
 
-        matched_header = None
         for h in headers:
             if stripped == h:
-                matched_header = h
                 stripped = ""
                 break
             if stripped.startswith(h):
-                matched_header = h
                 remainder = stripped[len(h):].strip()
                 stripped = re.sub(r"^[:：]\s*", "", remainder).strip()
                 break
@@ -223,7 +220,7 @@ def strip_template_headers(text: str, headers: list[str]) -> str:
 
 
 def combine_split_sections(parts: list[str]) -> str:
-    """将来の案B（枠分割）用：空でない枠だけを改行結合する"""
+    """互換用：空でない枠だけを改行結合する"""
     cleaned = [str(p or "").strip() for p in parts if str(p or "").strip()]
     return "\n".join(cleaned)
 
@@ -231,7 +228,6 @@ def combine_split_sections(parts: list[str]) -> str:
 # ==========================================================
 # 6. 品質チェック辞書（実ログ分析ベース・誤検知回避パターン付き）
 # ==========================================================
-# (正規表現パターン, 表示ラベル, 言い換え提案)
 NG_PATTERN_RULES = [
     (r"サボ", "サボり", "「学習ペースが乱れていた」「切り替えに時間がかかった」など客観表現へ"),
     (r"やる気がない|やる気が見えない", "やる気がない", "「やや疲れが見られた」「取り組み始めに時間がかかった」へ"),
@@ -247,7 +243,6 @@ NG_PATTERN_RULES = [
     (r"(?:（|\()?\s*笑\s*(?:）|\))?(?![顔いっう])", "笑（ネット表現）", "保護者向け報告書では削除してください"),
 ]
 
-# 塾あるある誤字・変換ミス辞書（全科目共通）
 COMMON_TYPO_RULES = [
     (r"大門", "大門 → 「大問」の変換ミスの可能性があります"),
     (r"感じ(?:の)?テスト|感じテスト", "感じテスト → 「漢字テスト」の変換ミスの可能性があります"),
@@ -263,7 +258,6 @@ COMMON_TYPO_RULES = [
     (r"内心(?=(?:点|が|を|と|なら|は))", "内心 → 成績の意味なら「内申」の変換ミスの可能性があります"),
 ]
 
-# 科目別の専門用語誤字辞書（他科目での誤検知を防止）
 SUBJECT_TYPO_RULES = {
     "数学": [
         (r"掃除", "掃除 → 数学では「相似」の変換ミスの可能性があります"),
@@ -282,7 +276,6 @@ SUBJECT_TYPO_RULES = {
     ],
 }
 
-# 文末のタメ口・常体検知パターン（句点・感嘆符・改行の直前のみ判定）
 CASUAL_ENDING_PATTERN = re.compile(
     r"(?<!しま)(?:しよう|いこう|行こう|頑張ろう|がんばろう|取り組もう|みよう|見よう|"
     r"気をつけよう|意識しよう|徹底しよう|確認しよう|解こう|直そう|覚えよう|書こう|考えよう|作ろう|復習しよう|目指そう|"
@@ -310,9 +303,170 @@ def _is_similar(text_a: str, text_b: str, threshold: float = 0.85, min_len: int 
     return difflib.SequenceMatcher(None, norm_a, norm_b).ratio() >= threshold
 
 
+def _check_single_box_text(text: str, subject: str = "") -> list[str]:
+    """1つの入力欄テキストに対して NG表現・誤字・タメ口をチェックする"""
+    warnings = []
+    if not text:
+        return warnings
+
+    # 1. NGワード検知（言い換え提案つき）
+    for pattern, label, suggestion in NG_PATTERN_RULES:
+        if re.search(pattern, text):
+            warnings.append(f"🚨 NG表現「{label}」 → {suggestion}")
+
+    # 2. 塾あるある誤字・変換ミス検知
+    for pattern, msg in COMMON_TYPO_RULES:
+        if re.search(pattern, text):
+            warnings.append(f"誤字・表記チェック：{msg}")
+
+    for pattern, msg in SUBJECT_TYPO_RULES.get(str(subject or "").strip(), []):
+        if re.search(pattern, text):
+            warnings.append(f"誤字・表記チェック（{subject}）：{msg}")
+
+    # 3. タメ口・常体文末検知
+    casual_hits = CASUAL_ENDING_PATTERN.findall(text)
+    if casual_hits:
+        sample = " / ".join(dict.fromkeys([h.strip() for h in casual_hits]))[:40]
+        warnings.append(f"口調チェック：タメ口・常体（{sample}）が含まれています。「です・ます調」への統一がおすすめです。")
+
+    return warnings
+
+
 # ==========================================================
-# 7. メイン品質チェック関数（案A・案B共通）
+# 7. メイン品質チェック関数（入力欄ごとに警告を分離して返す）
 # ==========================================================
+def evaluate_report_quality_by_field(
+    advice_raw: str,
+    parent_raw: str,
+    subject: str = "",
+    is_trial: bool = False,
+    has_next_hw: bool = False,
+    has_low_quiz: bool = False,
+    has_hw_unmet: bool = False,
+    last_advice: str = "",
+    last_parent_msg: str = "",
+    peer_reports: list[dict] | None = None,
+    is_group_class: bool = False,
+) -> dict:
+    """
+    入力欄ごとに整形テキストと警告リストを分離して返す。
+    - advice_warnings : 「学習アドバイス」欄のすぐ上に出す警告
+    - parent_warnings : 「本日の様子・ご連絡事項」欄のすぐ上に出す警告
+    - common_warnings : 両欄にまたがる警告（欄同士の丸コピーなど）
+    - all_warnings    : 全警告の結合リスト（確認チェック表示・保存時チェック用）
+    """
+    if is_trial:
+        clean_advice = str(advice_raw or "").strip()
+        clean_parent = str(parent_raw or "").strip()
+    else:
+        clean_advice = strip_template_headers(advice_raw, ADVICE_HEADERS)
+        clean_parent = strip_template_headers(parent_raw, PARENT_HEADERS)
+
+    # 両方とも実質空欄ならチェックをスキップ（引継ぎのみ記録する運用を邪魔しない）
+    if not clean_advice and not clean_parent:
+        return {
+            "advice": "",
+            "parent_msg": "",
+            "advice_warnings": [],
+            "parent_warnings": [],
+            "common_warnings": [],
+            "all_warnings": [],
+        }
+
+    advice_warnings = []
+    parent_warnings = []
+    common_warnings = []
+
+    # ----------------------------------------------------------
+    # 1. 「学習アドバイス」欄のチェック
+    # ----------------------------------------------------------
+    if clean_advice:
+        # NGワード・誤字・タメ口を最優先で上に表示
+        advice_warnings.extend(_check_single_box_text(clean_advice, subject))
+
+        if not is_trial:
+            adv_secs = (
+                extract_template_sections(advice_raw, ADVICE_HEADERS)
+                if any(h in str(advice_raw) for h in ADVICE_HEADERS)
+                else None
+            )
+            if clean_advice in LOW_VALUE_ONLY_TEXTS or len(clean_advice) < 15:
+                advice_warnings.append("内容が短めです（具体的な解き方やコツを一言添えると質が上がります）。")
+            elif adv_secs is not None:
+                if len(adv_secs.get(ADVICE_HEADER_TOPIC, "")) < 5:
+                    advice_warnings.append(f"{ADVICE_HEADER_TOPIC} が未記入または短めです。")
+                if len(adv_secs.get(ADVICE_HEADER_TIP, "")) < 10:
+                    advice_warnings.append(f"{ADVICE_HEADER_TIP} を具体的に書くと保護者満足度が上がります。")
+                if has_next_hw and len(adv_secs.get(ADVICE_HEADER_HW, "")) < 5:
+                    advice_warnings.append(f"次回の宿題が出ているため、{ADVICE_HEADER_HW} も一言添えるのがおすすめです。")
+
+            if _is_similar(clean_advice, last_advice, threshold=0.85, min_len=20):
+                advice_warnings.append("コピペ注意：前回のアドバイスとほぼ同一です。本日の具体内容に合わせて微調整してください。")
+        else:
+            if len(clean_advice) < 15:
+                advice_warnings.append("体験授業の「生徒の長所・褒めた点」が短めです。")
+
+        if not is_group_class and peer_reports:
+            for peer in peer_reports:
+                if _is_similar(clean_advice, peer.get("advice", ""), threshold=0.90, min_len=25):
+                    p_name = peer.get("name", "他の生徒")
+                    advice_warnings.append(f"同コマ重複注意：同じコマの {p_name} さんとほぼ同一の内容です。")
+                    break
+
+    # ----------------------------------------------------------
+    # 2. 「本日の様子・ご連絡事項」欄のチェック
+    # ----------------------------------------------------------
+    if clean_parent:
+        # NGワード・誤字・タメ口を最優先で上に表示
+        parent_warnings.extend(_check_single_box_text(clean_parent, subject))
+
+        if not is_trial:
+            par_secs = (
+                extract_template_sections(parent_raw, PARENT_HEADERS)
+                if any(h in str(parent_raw) for h in PARENT_HEADERS)
+                else None
+            )
+            if clean_parent in LOW_VALUE_ONLY_TEXTS or len(clean_parent) < 15:
+                parent_warnings.append("内容が短めです（今日できたこと＋今後の進め方を添えると安心感が高まります）。")
+            elif par_secs is not None:
+                if len(par_secs.get(PARENT_HEADER_DONE, "")) < 10:
+                    parent_warnings.append(f"{PARENT_HEADER_DONE} が未記入または短めです。")
+                plan_text = par_secs.get(PARENT_HEADER_PLAN, "")
+                if (has_low_quiz or has_hw_unmet) and len(plan_text) < 10:
+                    parent_warnings.append(f"小テストの課題または宿題未達成があるため、{PARENT_HEADER_PLAN} に塾でのフォロー方針を添えるのがおすすめです。")
+                elif len(plan_text) < 5:
+                    parent_warnings.append(f"{PARENT_HEADER_PLAN} が未記入です（順調な回も「次回は応用・次単元へ進みます」と添えると丁寧です）。")
+
+            if _is_similar(clean_parent, last_parent_msg, threshold=0.85, min_len=20):
+                parent_warnings.append("コピペ注意：前回の保護者連絡とほぼ同一です。本日の様子に合わせて微調整してください。")
+        else:
+            if len(clean_parent) < 15:
+                parent_warnings.append("体験授業の「保護者へお伝えしたいこと」が短めです。")
+
+        if not is_group_class and peer_reports:
+            for peer in peer_reports:
+                if _is_similar(clean_parent, peer.get("parent_msg", ""), threshold=0.90, min_len=25):
+                    p_name = peer.get("name", "他の生徒")
+                    parent_warnings.append(f"同コマ重複注意：同じコマの {p_name} さんとほぼ同一の内容です。")
+                    break
+
+    # ----------------------------------------------------------
+    # 3. 両欄にまたがるチェック
+    # ----------------------------------------------------------
+    if _is_similar(clean_advice, clean_parent, threshold=0.85, min_len=20):
+        common_warnings.append("コピペ注意：「学習アドバイス」と「保護者連絡」の内容がほぼ同一です（アドバイス＝解き方のコツ／保護者連絡＝様子と今後の進め方に書き分けると丁寧です）。")
+
+    all_warnings = advice_warnings + parent_warnings + common_warnings
+    return {
+        "advice": clean_advice,
+        "parent_msg": clean_parent,
+        "advice_warnings": advice_warnings,
+        "parent_warnings": parent_warnings,
+        "common_warnings": common_warnings,
+        "all_warnings": all_warnings,
+    }
+
+
 def evaluate_report_quality(
     advice_raw: str,
     parent_raw: str,
@@ -329,109 +483,18 @@ def evaluate_report_quality(
     split_advice_sections: dict[str, str] | None = None,
     split_parent_sections: dict[str, str] | None = None,
 ) -> tuple[str, str, list[str]]:
-    """
-    入力テキストを保存用（見出し削除済み）に整形しつつ、品質警告リストを返す。
-    ※必須ブロックは行わず、すべて警告（確認チェックで保存可）として返す。
-    ※アドバイス・保護者連絡が両方とも実質空欄の場合は警告を出さない（引継ぎのみ保存を妨げない）。
-
-    Returns:
-        (clean_advice, clean_parent_msg, warnings)
-    """
-    if is_trial or input_mode == "split":
-        clean_advice = str(advice_raw or "").strip()
-        clean_parent = str(parent_raw or "").strip()
-    else:
-        clean_advice = strip_template_headers(advice_raw, ADVICE_HEADERS)
-        clean_parent = strip_template_headers(parent_raw, PARENT_HEADERS)
-
-    # 両方とも実質空欄ならチェックをスキップ（引継ぎのみ記録する運用を邪魔しない）
-    if not clean_advice and not clean_parent:
-        return "", "", []
-
-    warnings = []
-
-    # --- A. 見出しごとの記入漏れ・短文チェック（通常授業のみ） ---
-    if not is_trial:
-        if input_mode == "split":
-            adv_secs = split_advice_sections or {}
-            par_secs = split_parent_sections or {}
-        else:
-            adv_secs = extract_template_sections(advice_raw, ADVICE_HEADERS) if any(h in str(advice_raw) for h in ADVICE_HEADERS) else None
-            par_secs = extract_template_sections(parent_raw, PARENT_HEADERS) if any(h in str(parent_raw) for h in PARENT_HEADERS) else None
-
-        # アドバイス欄の項目チェック（アドバイス欄に何か書いた場合）
-        if clean_advice:
-            if clean_advice in LOW_VALUE_ONLY_TEXTS or len(clean_advice) < 15:
-                warnings.append("学習アドバイスが短めです（具体的な解き方やコツを一言添えると質が上がります）。")
-            elif adv_secs is not None:
-                if len(adv_secs.get(ADVICE_HEADER_TOPIC, "")) < 5:
-                    warnings.append(f"学習アドバイス：{ADVICE_HEADER_TOPIC} が未記入または短めです。")
-                if len(adv_secs.get(ADVICE_HEADER_TIP, "")) < 10:
-                    warnings.append(f"学習アドバイス：{ADVICE_HEADER_TIP} を具体的に書くと保護者満足度が上がります。")
-                if has_next_hw and len(adv_secs.get(ADVICE_HEADER_HW, "")) < 5:
-                    warnings.append(f"次回の宿題が出ているため、{ADVICE_HEADER_HW} も一言添えるのがおすすめです。")
-
-        # 保護者連絡欄の項目チェック（保護者連絡欄に何か書いた場合）
-        if clean_parent:
-            if clean_parent in LOW_VALUE_ONLY_TEXTS or len(clean_parent) < 15:
-                warnings.append("本日の様子・ご連絡事項が短めです（今日できたこと＋今後の進め方を添えると安心感が高まります）。")
-            elif par_secs is not None:
-                if len(par_secs.get(PARENT_HEADER_DONE, "")) < 10:
-                    warnings.append(f"保護者連絡：{PARENT_HEADER_DONE} が未記入または短めです。")
-                plan_text = par_secs.get(PARENT_HEADER_PLAN, "")
-                if (has_low_quiz or has_hw_unmet) and len(plan_text) < 10:
-                    warnings.append(f"小テストの課題または宿題未達成があるため、{PARENT_HEADER_PLAN} に塾でのフォロー方針を添えるのがおすすめです。")
-                elif len(plan_text) < 5:
-                    warnings.append(f"保護者連絡：{PARENT_HEADER_PLAN} が未記入です（順調な回も「次回は応用・次単元へ進みます」と添えると丁寧です）。")
-    else:
-        if clean_advice and len(clean_advice) < 15:
-            warnings.append("体験授業の「生徒の長所・褒めた点」が短めです。")
-        if clean_parent and len(clean_parent) < 15:
-            warnings.append("体験授業の「保護者へお伝えしたいこと」が短めです。")
-
-    full_text = f"{clean_advice}\n{clean_parent}".strip()
-
-    # --- B. NGワード検知（言い換え提案つき） ---
-    for pattern, label, suggestion in NG_PATTERN_RULES:
-        if re.search(pattern, full_text):
-            warnings.append(f"表現注意「{label}」 → {suggestion}")
-
-    # --- C. 塾あるある誤字・変換ミス検知 ---
-    for pattern, msg in COMMON_TYPO_RULES:
-        if re.search(pattern, full_text):
-            warnings.append(f"誤字・表記チェック：{msg}")
-
-    for pattern, msg in SUBJECT_TYPO_RULES.get(str(subject or "").strip(), []):
-        if re.search(pattern, full_text):
-            warnings.append(f"誤字・表記チェック（{subject}）：{msg}")
-
-    # --- D. タメ口・常体文末検知 ---
-    casual_hits = CASUAL_ENDING_PATTERN.findall(full_text)
-    if casual_hits:
-        sample = " / ".join(dict.fromkeys([h.strip() for h in casual_hits]))[:40]
-        warnings.append(f"口調チェック：タメ口・常体（{sample}）が含まれています。保護者様も読むため「です・ます調」への統一がおすすめです。")
-
-    # --- E. コピペ検知（3種類） ---
-    # E-1. アドバイス欄と保護者連絡欄の丸コピー
-    if _is_similar(clean_advice, clean_parent, threshold=0.85, min_len=20):
-        warnings.append("コピペ注意：「学習アドバイス」と「保護者連絡」の内容がほぼ同一です（アドバイス＝解き方のコツ／保護者連絡＝様子と今後の進め方に書き分けると丁寧です）。")
-
-    # E-2. 前回報告書とのコピペ使い回し（通常授業のみ）
-    if not is_trial:
-        if _is_similar(clean_advice, last_advice, threshold=0.85, min_len=20):
-            warnings.append("コピペ注意：「学習アドバイス」が前回とほぼ同一です。本日の具体内容に合わせて微調整してください。")
-        if _is_similar(clean_parent, last_parent_msg, threshold=0.85, min_len=20):
-            warnings.append("コピペ注意：「保護者連絡」が前回とほぼ同一です。本日の様子に合わせて微調整してください。")
-
-    # E-3. 同コマ内の別生徒との丸コピー（個別授業のみ・集団授業は除外）
-    if not is_group_class and peer_reports:
-        for peer in peer_reports:
-            p_name = peer.get("name", "他の生徒")
-            if _is_similar(clean_advice, peer.get("advice", ""), threshold=0.90, min_len=25):
-                warnings.append(f"同コマ重複注意：「学習アドバイス」が同じコマの {p_name} さんとほぼ同一です。")
-                break
-            if _is_similar(clean_parent, peer.get("parent_msg", ""), threshold=0.90, min_len=25):
-                warnings.append(f"同コマ重複注意：「保護者連絡」が同じコマの {p_name} さんとほぼ同一です。")
-                break
-
-    return clean_advice, clean_parent, warnings
+    """既存呼び出しとの互換ラッパー"""
+    res = evaluate_report_quality_by_field(
+        advice_raw=advice_raw,
+        parent_raw=parent_raw,
+        subject=subject,
+        is_trial=is_trial,
+        has_next_hw=has_next_hw,
+        has_low_quiz=has_low_quiz,
+        has_hw_unmet=has_hw_unmet,
+        last_advice=last_advice,
+        last_parent_msg=last_parent_msg,
+        peer_reports=peer_reports,
+        is_group_class=is_group_class,
+    )
+    return res["advice"], res["parent_msg"], res["all_warnings"]
