@@ -28,18 +28,14 @@ from utils.calc_logic import (
 )
 from utils.api_guard import robust_api_call
 from utils.report_guard import (
-    ADVICE_TEMPLATE,
-    PARENT_MSG_TEMPLATE,
-    ADVICE_HEADERS,
-    PARENT_HEADERS,
     REPHRASE_GUIDE_MARKDOWN,
     REPORT_HEADING_ADVICE,
     REPORT_HEADING_PARENT,
     REPORT_HEADING_TRIAL_ADVICE,
     REPORT_HEADING_TRIAL_PARENT,
     get_parent_care_note,
-    evaluate_report_quality_by_field,
-    strip_template_headers,
+    combine_split_sections,
+    evaluate_split_report_quality,
 )
 
 # --- 🚀 キャッシュ関数群 ---
@@ -67,7 +63,7 @@ def cached_get_all_logs():
     df = robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
     return df.copy() if not df.empty else df
 
-# 🌟 5万文字エラー対策＋連続コマチェック(next_cont_)＋警告確認(warn_ack_)を追加
+# 🌟 案B（5枠分割）キー＋体験授業キー＋連続コマ(next_cont_)＋警告確認(warn_ack_)
 DRAFT_PREFIXES = (
     "class_date_", "class_type_", 
     "sb_", "sel_student_", "new_name_", "att_", "late_", "sub_", "texts_", "new_usage_text_", 
@@ -75,7 +71,8 @@ DRAFT_PREFIXES = (
     "num_q_", "q_name_", "q_chap_", "q_score_", "w_",
     "cont_", "hw_forgot_", "done_start_", "done_end_", "conc_", "reac_", "hw_texts_", "new_hw_text_", 
     "n_start_", "n_end_", "hw_unit_", "advc_", "p_msg_", "next_h_", "d_s_", "d_e_", "n_s_", "n_e_", "hw_ranges_num_",
-    "hw_reason_", "hw_fix_", "bring_", "num_sw_", "sw_text_", "sw_s_", "sw_e_", "next_cont_", "warn_ack_"
+    "hw_reason_", "hw_fix_", "bring_", "num_sw_", "sw_text_", "sw_s_", "sw_e_", "next_cont_", "warn_ack_",
+    "adv_topic_", "adv_tip_", "adv_hw_", "p_done_", "p_plan_"
 )
 
 ATT_CONTINUOUS_AUTO = "出席（連続コマ・報告書省略）"
@@ -138,13 +135,20 @@ def _build_continuous_next_row(date_str, student_id, name, teacher_name,
         next_bring=""
     )
 
-def _reset_comment_templates(adv_key: str, msg_key: str):
-    """テンプレート見出しを再挿入するコールバック（ウィジェット描画後でも安全に更新）"""
-    st.session_state[adv_key] = ADVICE_TEMPLATE
-    st.session_state[msg_key] = PARENT_MSG_TEMPLATE
+def _render_slot_warnings(slot, warnings: list[str], title: str = ""):
+    """指定コンテナ（各入力欄のすぐ上）に警告リストを描画する"""
+    if not warnings:
+        return
+    with slot:
+        if title:
+            st.warning(f"⚠️ **{title}**\n" + "\n".join([f"- {w}" for w in warnings]))
+        elif len(warnings) == 1:
+            st.warning(f"⚠️ {warnings[0]}")
+        else:
+            st.warning("⚠️ **表現・内容チェック：**\n" + "\n".join([f"- {w}" for w in warnings]))
 
 def _collect_peer_reports(b: int, current_i: int, num_students: int) -> list[dict]:
-    """同コマ内の別生徒の入力済みコメント（見出し除去後）を収集する"""
+    """同コマ内の別生徒の入力済みコメント（案B：5枠結合後／体験2枠）を収集する"""
     peers = []
     for j in range(num_students):
         if j == current_i:
@@ -169,10 +173,19 @@ def _collect_peer_reports(b: int, current_i: int, num_students: int) -> list[dic
         if not peer_name:
             continue
 
-        raw_adv = str(st.session_state.get(f"advc_{b}_{j}", ""))
-        raw_msg = str(st.session_state.get(f"p_msg_{b}_{j}", ""))
-        clean_adv = raw_adv.strip() if peer_is_trial else strip_template_headers(raw_adv, ADVICE_HEADERS)
-        clean_msg = raw_msg.strip() if peer_is_trial else strip_template_headers(raw_msg, PARENT_HEADERS)
+        if peer_is_trial:
+            clean_adv = str(st.session_state.get(f"advc_{b}_{j}", "")).strip()
+            clean_msg = str(st.session_state.get(f"p_msg_{b}_{j}", "")).strip()
+        else:
+            clean_adv = combine_split_sections([
+                st.session_state.get(f"adv_topic_{b}_{j}", ""),
+                st.session_state.get(f"adv_tip_{b}_{j}", ""),
+                st.session_state.get(f"adv_hw_{b}_{j}", ""),
+            ])
+            clean_msg = combine_split_sections([
+                st.session_state.get(f"p_done_{b}_{j}", ""),
+                st.session_state.get(f"p_plan_{b}_{j}", ""),
+            ])
 
         if clean_adv or clean_msg:
             peers.append({
@@ -438,6 +451,8 @@ def render_multi_input_page():
                                         is_hw_forgotten = False
                                         last_advice = ""
                                         last_parent_msg = ""
+                                        last_hw_text = ""
+                                        last_hw_pages = ""
 
                                         filtered_text_options = []
                                         for t in text_options:
@@ -796,25 +811,43 @@ def render_multi_input_page():
                                                     unsafe_allow_html=True
                                                 )
 
-                                            adv_key = f"advc_{b}_{i}"
-                                            msg_key = f"p_msg_{b}_{i}"
+                                            has_next_hw = False if is_trial else ((selected_hw_text_str not in ["", "-"]) or is_continuous)
+                                            has_low_quiz = any(
+                                                (q.get("full_marks", 100) > 0 and (q.get("score", 0) / q.get("full_marks", 100)) < 0.8)
+                                                for q in quiz_records
+                                            )
+                                            has_hw_unmet = False if is_trial else ((assigned_p > 0 and completed_p < assigned_p) or is_hw_forgotten)
+
                                             handover_key = f"next_h_{b}_{i}"
+                                            adv_topic = ""
+                                            adv_tip = ""
+                                            adv_hw = ""
+                                            p_done = ""
+                                            p_plan = ""
+                                            trial_advice = ""
+                                            trial_parent = ""
+
+                                            # 各入力欄・各セクションの「すぐ上」に警告を差し込むためのコンテナ枠
+                                            adv_group_warn_slot = None
+                                            adv_topic_warn_slot = None
+                                            adv_tip_warn_slot = None
+                                            adv_hw_warn_slot = None
+                                            par_group_warn_slot = None
+                                            p_done_warn_slot = None
+                                            p_plan_warn_slot = None
+                                            trial_adv_warn_slot = None
+                                            trial_par_warn_slot = None
 
                                             if is_trial:
-                                                # 通常生→体験生へ切り替えた際、未編集テンプレが残っていたら空に戻す
-                                                if st.session_state.get(adv_key) == ADVICE_TEMPLATE:
-                                                    st.session_state[adv_key] = ""
-                                                if st.session_state.get(msg_key) == PARENT_MSG_TEMPLATE:
-                                                    st.session_state[msg_key] = ""
-
                                                 st.write("💬 **体験授業コメント（保護者へ送信・です/ます調）**")
 
-                                                # 各入力欄のすぐ上に警告を差し込むためのコンテナ枠
-                                                adv_warn_slot = st.container()
-                                                advice_raw = st.text_area("🌟 生徒の長所・褒めた点", height=95, key=adv_key)
+                                                adv_group_warn_slot = st.container()
+                                                trial_adv_warn_slot = st.container()
+                                                trial_advice = st.text_area("🌟 生徒の長所・褒めた点", height=95, key=f"advc_{b}_{i}")
 
-                                                parent_warn_slot = st.container()
-                                                parent_raw = st.text_area("👪 保護者へお伝えしたいこと", height=95, key=msg_key)
+                                                par_group_warn_slot = st.container()
+                                                trial_par_warn_slot = st.container()
+                                                trial_parent = st.text_area("👪 保護者へお伝えしたいこと", height=95, key=f"p_msg_{b}_{i}")
 
                                                 next_handover = st.text_area(
                                                     "🔒 入塾に向けた課題・特記事項（保護者には送信されません）",
@@ -823,53 +856,67 @@ def render_multi_input_page():
                                                     placeholder="例：計算は丁寧だが文章題に苦手意識あり。次回は図を描く指導から（保護者非公開）"
                                                 )
                                             else:
-                                                # 案A確定：初回表示時・空欄時のみテンプレート見出しを自動セット（下書き復元時は上書きしない）
-                                                if adv_key not in st.session_state or st.session_state[adv_key] == "":
-                                                    st.session_state[adv_key] = ADVICE_TEMPLATE
-                                                if msg_key not in st.session_state or st.session_state[msg_key] == "":
-                                                    st.session_state[msg_key] = PARENT_MSG_TEMPLATE
+                                                # ==========================================
+                                                # 🧩 案B確定：5枠分割UI（各枠のすぐ上に警告表示）
+                                                # ==========================================
+                                                st.write("🗣️ **学習アドバイス（保護者へ送信・です/ます調）**")
+                                                st.caption("📝 各枠に入力すると、保存時に自然な段落へ自動結合されます（全枠空欄のままでも保存可）。")
 
-                                                st.write("💬 **保護者向けコメント（です・ます調で統一）**")
-                                                st.caption("📝 各【見出し】の下に記入してください。保存時に【見出し】は自動削除され、自然な文章で送信されます（空欄のままでも保存可）。")
+                                                adv_group_warn_slot = st.container()
 
-                                                # 各入力欄のすぐ上に警告を差し込むためのコンテナ枠
-                                                adv_warn_slot = st.container()
-                                                advice_raw = st.text_area(
-                                                    "🗣️ 学習アドバイス（保護者へ送信）",
-                                                    height=175,
-                                                    key=adv_key
+                                                adv_topic_warn_slot = st.container()
+                                                adv_topic = st.text_area(
+                                                    "① 本日扱った内容と課題",
+                                                    height=72,
+                                                    key=f"adv_topic_{b}_{i}",
+                                                    placeholder="例：進行形の作り方を扱いました。ingをつけるルールにまだ迷う場面がありました。"
                                                 )
 
-                                                parent_warn_slot = st.container()
-                                                parent_raw = st.text_area(
-                                                    "📢 本日の様子・ご連絡事項（保護者へ送信）",
-                                                    height=145,
-                                                    key=msg_key
+                                                adv_tip_warn_slot = st.container()
+                                                adv_tip = st.text_area(
+                                                    "② 具体的な解き方・覚え方のコツ（★重要）",
+                                                    height=72,
+                                                    key=f"adv_tip_{b}_{i}",
+                                                    placeholder="例：単語の最後がeで終わるときはeを消してingをつける手順を順番に確認しましょう。"
                                                 )
 
-                                                # ↺ テンプレ再挿入（本文入力済みのときは誤消去防止のため確認ポップオーバーを表示）
-                                                has_typed_body = bool(
-                                                    strip_template_headers(advice_raw, ADVICE_HEADERS)
-                                                    or strip_template_headers(parent_raw, PARENT_HEADERS)
+                                                hw_box_label = (
+                                                    "③ 宿題・今後の演習で意識すること"
+                                                    if has_next_hw
+                                                    else "③ 今後の演習で意識すること（宿題なしのため任意）"
                                                 )
-                                                if has_typed_body:
-                                                    with st.popover("↺ テンプレを再挿入", use_container_width=False):
-                                                        st.warning("入力中のアドバイス・保護者連絡をテンプレート初期状態へ戻しますか？")
-                                                        st.button(
-                                                            "初期テンプレに戻す",
-                                                            key=f"confirm_tpl_reset_{b}_{i}",
-                                                            type="primary",
-                                                            use_container_width=True,
-                                                            on_click=_reset_comment_templates,
-                                                            args=(adv_key, msg_key),
-                                                        )
-                                                else:
-                                                    st.button(
-                                                        "↺ テンプレを再挿入",
-                                                        key=f"btn_tpl_reset_{b}_{i}",
-                                                        on_click=_reset_comment_templates,
-                                                        args=(adv_key, msg_key),
-                                                    )
+                                                adv_hw_warn_slot = st.container()
+                                                adv_hw = st.text_area(
+                                                    hw_box_label,
+                                                    height=72,
+                                                    key=f"adv_hw_{b}_{i}",
+                                                    placeholder="例：宿題でも元の動詞の形を隣にメモしてからingを付けることを意識してみてください。"
+                                                )
+
+                                                st.write("📢 **本日の様子・ご連絡事項（保護者へ送信・です/ます調）**")
+
+                                                par_group_warn_slot = st.container()
+
+                                                p_done_warn_slot = st.container()
+                                                p_done = st.text_area(
+                                                    "① 本日の内容とできたこと・様子",
+                                                    height=72,
+                                                    key=f"p_done_{b}_{i}",
+                                                    placeholder="例：本日は進行形の文法を行いました。解説後は自分でミスに気づいて書き直せていました。"
+                                                )
+
+                                                plan_box_label = (
+                                                    "② 課題と今後の進め方・塾でのフォロー（⚠️小テスト/宿題フォロー推奨）"
+                                                    if (has_low_quiz or has_hw_unmet)
+                                                    else "② 課題と今後の進め方（塾での方針）"
+                                                )
+                                                p_plan_warn_slot = st.container()
+                                                p_plan = st.text_area(
+                                                    plan_box_label,
+                                                    height=72,
+                                                    key=f"p_plan_{b}_{i}",
+                                                    placeholder="例：基本単語の定着が課題のため、次回からキクタンを1から実施して基礎を固めていきます。"
+                                                )
 
                                                 next_handover = st.text_area(
                                                     "🔒 次回への引継ぎ事項・校舎内メモ（保護者には送信されません）",
@@ -878,20 +925,19 @@ def render_multi_input_page():
                                                     placeholder="例：次回小テスト〇章→テキストP.〇〇から。点数が低く落ち込み気味なので最初に褒めてほしい（保護者非公開）"
                                                 )
 
-                                            # 🛡️ リアルタイム品質チェック（入力欄ごとに警告を分離・必須ブロックなし）
-                                            has_next_hw = False if is_trial else ((selected_hw_text_str not in ["", "-"]) or is_continuous)
-                                            has_low_quiz = any(
-                                                (q.get("full_marks", 100) > 0 and (q.get("score", 0) / q.get("full_marks", 100)) < 0.8)
-                                                for q in quiz_records
-                                            )
-                                            has_hw_unmet = False if is_trial else ((assigned_p > 0 and completed_p < assigned_p) or is_hw_forgotten)
+                                            # 🛡️ リアルタイム品質チェック（5枠それぞれに警告を分離・必須ブロックなし）
                                             peer_reports = _collect_peer_reports(b, i, num_students)
 
-                                            guard_res = evaluate_report_quality_by_field(
-                                                advice_raw=advice_raw,
-                                                parent_raw=parent_raw,
+                                            guard_res = evaluate_split_report_quality(
+                                                adv_topic=adv_topic,
+                                                adv_tip=adv_tip,
+                                                adv_hw=adv_hw,
+                                                p_done=p_done,
+                                                p_plan=p_plan,
                                                 subject=subject,
                                                 is_trial=is_trial,
+                                                trial_advice=trial_advice,
+                                                trial_parent=trial_parent,
                                                 has_next_hw=has_next_hw,
                                                 has_low_quiz=has_low_quiz,
                                                 has_hw_unmet=has_hw_unmet,
@@ -903,27 +949,25 @@ def render_multi_input_page():
 
                                             advice = guard_res["advice"]
                                             parent_msg = guard_res["parent_msg"]
-                                            adv_warnings = guard_res["advice_warnings"]
-                                            par_warnings = guard_res["parent_warnings"]
+                                            field_warnings = guard_res["field_warnings"]
+                                            adv_group_warnings = guard_res["advice_group_warnings"]
+                                            par_group_warnings = guard_res["parent_group_warnings"]
                                             common_warnings = guard_res["common_warnings"]
                                             val_warnings = guard_res["all_warnings"]
 
-                                            # 👆 各入力欄の「すぐ上」に該当欄の警告を差し込み表示
-                                            if adv_warnings:
-                                                with adv_warn_slot:
-                                                    adv_warn_title = "長所・褒めた点の表現チェック" if is_trial else "学習アドバイスの表現・内容チェック"
-                                                    st.warning(
-                                                        f"⚠️ **{adv_warn_title}（保護者へそのまま届きます）：**\n"
-                                                        + "\n".join([f"- {w}" for w in adv_warnings])
-                                                    )
+                                            # 👆 各入力欄・セクションの「すぐ上」に該当警告を差し込み表示
+                                            _render_slot_warnings(adv_group_warn_slot, adv_group_warnings)
+                                            _render_slot_warnings(par_group_warn_slot, par_group_warnings)
 
-                                            if par_warnings:
-                                                with parent_warn_slot:
-                                                    par_warn_title = "保護者へお伝えしたいことの表現チェック" if is_trial else "本日の様子・ご連絡事項の表現・内容チェック"
-                                                    st.warning(
-                                                        f"⚠️ **{par_warn_title}（保護者へそのまま届きます）：**\n"
-                                                        + "\n".join([f"- {w}" for w in par_warnings])
-                                                    )
+                                            if is_trial:
+                                                _render_slot_warnings(trial_adv_warn_slot, field_warnings["trial_advice"])
+                                                _render_slot_warnings(trial_par_warn_slot, field_warnings["trial_parent"])
+                                            else:
+                                                _render_slot_warnings(adv_topic_warn_slot, field_warnings["adv_topic"])
+                                                _render_slot_warnings(adv_tip_warn_slot, field_warnings["adv_tip"])
+                                                _render_slot_warnings(adv_hw_warn_slot, field_warnings["adv_hw"])
+                                                _render_slot_warnings(p_done_warn_slot, field_warnings["p_done"])
+                                                _render_slot_warnings(p_plan_warn_slot, field_warnings["p_plan"])
 
                                             if common_warnings:
                                                 st.warning(
@@ -938,9 +982,9 @@ def render_multi_input_page():
                                                     key=f"warn_ack_{b}_{i}"
                                                 )
 
-                                            # 📱 見出し削除後の見え方をその場で確認できる送信プレビュー
+                                            # 📱 結合後の見え方をその場で確認できる送信プレビュー
                                             if advice or parent_msg:
-                                                with st.expander("📱 保護者への送信プレビュー（見出し削除後）", expanded=False):
+                                                with st.expander("📱 保護者への送信プレビュー（結合後）", expanded=False):
                                                     h_adv = REPORT_HEADING_TRIAL_ADVICE if is_trial else REPORT_HEADING_ADVICE
                                                     h_par = REPORT_HEADING_TRIAL_PARENT if is_trial else REPORT_HEADING_PARENT
                                                     if advice:
@@ -978,7 +1022,7 @@ def render_multi_input_page():
                                         single_btn_label = f"👤 {name} の記録を保存（連続2コマ分）" if (is_next_continuous and next_class_slot) else f"👤 {name} の記録だけを個別に保存"
                                         if st.button(single_btn_label, key=f"save_single_{b}_{i}", use_container_width=True):
                                             if val_warnings and not warn_ack:
-                                                st.warning("⚠️ 入力欄のすぐ上に出ている黄色枠の警告を修正するか、「上記の警告を確認しました」にチェックを入れてから保存してください。")
+                                                st.warning("⚠️ 各入力欄のすぐ上に出ている黄色枠の警告を修正するか、「上記の警告を確認しました」にチェックを入れてから保存してください。")
                                             else:
                                                 with st.status(f"{name} のデータを保存中...", expanded=True) as status:
                                                     date_str_s = date.strftime("%Y/%m/%d") if hasattr(date, 'strftime') else str(date)
@@ -1077,7 +1121,7 @@ def render_multi_input_page():
 
                     if unacked_students:
                         st.warning(
-                            "⚠️ 表現チェックが未確認の生徒がいるため一括保存を待機しました。入力欄のすぐ上に出ている警告を修正するか、確認チェックを入れてから再度押してください：\n- "
+                            "⚠️ 表現チェックが未確認の生徒がいるため一括保存を待機しました。各入力欄のすぐ上に出ている警告を修正するか、確認チェックを入れてから再度押してください：\n- "
                             + "\n- ".join(unacked_students)
                         )
                     else:
@@ -1229,7 +1273,8 @@ def render_multi_input_page():
             "saved_flag", "saved_name", "saved_att", "saved_next_cont",
             "hw_reason", "hw_fix", "bring", "adv_unit", "hw_unit",
             "adv_ranges_num", "adv_s", "adv_e",
-            "num_sw", "sw_text", "sw_s", "sw_e", "next_cont", "warn_ack"
+            "num_sw", "sw_text", "sw_s", "sw_e", "next_cont", "warn_ack",
+            "adv_topic", "adv_tip", "adv_hw", "p_done", "p_plan"
         ]
         for i_idx in range(students_count):
             for key in list(st.session_state.keys()):
