@@ -14,7 +14,8 @@ from utils.g_sheets import (
     get_quiz_master_dict,
     get_all_accounts,
     get_student_master,
-    load_system_settings
+    load_system_settings,
+    save_line_history
 )
 from utils.g_drive import (
     get_all_student_folders_map,
@@ -783,6 +784,11 @@ def render_report_generation_tab(can_use_report):
                                         ok, detail = send_line_push_message(bucket_name, item["line_ids"], msg_to_send)
                                         if ok:
                                             robust_api_call(update_sent_flag, date_str, sid, True)
+                                            robust_api_call(
+                                                save_line_history,
+                                                "送信", bucket_name, sid, sname, "授業報告", msg_to_send, admin_name,
+                                                fallback_value=False
+                                            )
                                             ok_names.append(sname)
                                         else:
                                             ng_logs.append(f"{sname}: {detail}")
@@ -867,6 +873,11 @@ def render_report_generation_tab(can_use_report):
                                         with st.spinner("公式LINEへ再送信中..."):
                                             ok, detail = send_line_push_message(send_branch, line_ids, edited_message)
                                         if ok:
+                                            robust_api_call(
+                                                save_line_history,
+                                                "送信", send_branch, student_id, student_name, "授業報告(再送)", edited_message, admin_name,
+                                                fallback_value=False
+                                            )
                                             st.success(detail)
                                             time.sleep(1.2)
                                             st.rerun()
@@ -883,6 +894,11 @@ def render_report_generation_tab(can_use_report):
                                         ok, detail = send_line_push_message(send_branch, line_ids, edited_message)
                                     if ok:
                                         robust_api_call(update_sent_flag, date_str, student_id, True)
+                                        robust_api_call(
+                                            save_line_history,
+                                            "送信", send_branch, student_id, student_name, "授業報告", edited_message, admin_name,
+                                            fallback_value=False
+                                        )
                                         st.success(detail)
                                         time.sleep(1.2)
                                         st.rerun()
