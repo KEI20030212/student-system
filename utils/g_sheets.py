@@ -404,20 +404,35 @@ def save_seating_data(seating_dict):
     load_seating_data.clear()
 
 
-def update_student_info(student_id, name, grade, school, target, subjects, ability, motivation, naishin, dev_score, hw_rate, exam_status="未設定", school_type="未設定", contract_course="", student_type="", parent_email=""):
-    ws = get_worksheet("設定_生徒情報")
+def update_student_info(
+    student_id, name, grade, school, target, subjects,
+    ability, motivation, naishin, dev_score, hw_rate,
+    exam_status="未設定", school_type="未設定", contract_course="",
+    student_type="", parent_email="",
+    parent_care_note=None, line_user_id=None
+):
+    gc = get_gc_client()
+    sh = gc.open_by_key(SPREADSHEET_ID)
+    ws = sh.worksheet("設定_生徒情報")
+
     all_data = ws.get_all_values()
     header = all_data[0]
 
-    required_cols = ['内申点', '最新偏差値', '宿題履行率', '受験区分', '学校区分', '契約コース', 'タイプ', '保護者メールアドレス']
+    required_cols = [
+        '内申点', '最新偏差値', '宿題履行率', '受験区分', '学校区分',
+        '契約コース', 'タイプ', '保護者メールアドレス', '保護者配慮メモ', 'LINEユーザーID'
+    ]
     missing_cols = [col for col in required_cols if col not in header]
     if missing_cols:
-        header.extend(missing_cols)
-        ws.update(values=[header], range_name="A1")
+        if len(header) + len(missing_cols) > ws.col_count:
+            ws.add_cols(len(missing_cols) + 2)
+        for col in missing_cols:
+            ws.update_cell(1, len(header) + 1, col)
+            header.append(col)
 
     row_index = -1
     for i, row in enumerate(all_data):
-        if len(row) > 0 and row[0] == str(student_id):
+        if len(row) > 0 and str(row[0]).strip() == str(student_id).strip():
             row_index = i + 1
             break
 
@@ -439,8 +454,13 @@ def update_student_info(student_id, name, grade, school, target, subjects, abili
         '学校区分': school_type,
         '契約コース': contract_course,
         'タイプ': student_type,
-        '保護者メールアドレス': parent_email
+        '保護者メールアドレス': parent_email,
     }
+    # None の場合は既存の値を保持し、明示的に渡されたときのみ上書き
+    if parent_care_note is not None:
+        row_dict['保護者配慮メモ'] = str(parent_care_note).strip()
+    if line_user_id is not None:
+        row_dict['LINEユーザーID'] = str(line_user_id).strip()
 
     row_to_save = []
     for i, col in enumerate(header):
@@ -453,14 +473,170 @@ def update_student_info(student_id, name, grade, school, target, subjects, abili
     if row_index != -1:
         range_label = f"A{row_index}:{gspread.utils.rowcol_to_a1(row_index, len(header))}"
         ws.update(range_name=range_label, values=[row_to_save])
-        print(f"ID:{student_id} のデータを更新しました。")
     else:
         ws.append_row(row_to_save)
-        print(f"ID:{student_id} を新規登録しました。")
 
-    # ピンポイントで生徒関連のキャッシュのみクリア
     get_student_master.clear()
     get_student_info.clear()
+
+
+def _ensure_test_score_columns(ws):
+    """成績_定期テストシートに必要な拡張列を自動追加する"""
+    header = ws.row_values(1)
+    required_cols = [
+        '日時', '生徒名', 'テスト種別',
+        '英語', '数学', '国語', '理科', '社会', '総合',
+        '英語 偏差値', '数学 偏差値', '国語 偏差値', '理科 偏差値', '社会 偏差値',
+        '偏差値_3科', '偏差値_5科',
+        '保体', '技術', '家庭', '美術', '音楽', '9科総合',
+        '英語 内申', '数学 内申', '国語 内申', '理科 内申', '社会 内申',
+        '保体 内申', '技家 内申', '美術 内申', '音楽 内申',
+        '英語 態度', '数学 態度', '国語 態度', '理科 態度', '社会 態度',
+        '保体 態度', '技家 態度', '美術 態度', '音楽 態度',
+        # 🌟 Phase 1 拡張列（既存データの右端へ安全に追加）
+        '生徒ID', '模試名', '志望校判定', '結果票URL', 'メモ'
+    ]
+    missing_cols = [col for col in required_cols if col not in header]
+    if missing_cols:
+        if len(header) + len(missing_cols) > ws.col_count:
+            ws.add_cols(len(missing_cols) + 5)
+        header.extend(missing_cols)
+        ws.update(values=[header], range_name="A1")
+    return header
+
+
+def _build_test_score_row_dict(
+    date, name, test_type, eng, math_score, jpn, sci, soc,
+    dev_eng=None, dev_math=None, dev_jpn=None, dev_sci=None, dev_soc=None,
+    dev_3=None, dev_5=None,
+    pe=None, tech=None, home=None, mus=None, art=None, is_naishin=False,
+    att_eng=None, att_math=None, att_jpn=None, att_sci=None, att_soc=None,
+    att_pe=None, att_gika=None, att_art=None, att_mus=None,
+    student_id="", mock_name="", target_judge="", result_url="", memo=""
+):
+    date_str = date.strftime("%Y/%m/%d") if hasattr(date, "strftime") else str(date)
+    row_dict = {
+        '日時': date_str,
+        '生徒名': name,
+        'テスト種別': test_type,
+        '生徒ID': str(student_id or "").strip(),
+        '模試名': str(mock_name or "").strip() or "-",
+        '志望校判定': str(target_judge or "").strip() or "-",
+        '結果票URL': str(result_url or "").strip() or "-",
+        'メモ': str(memo or "").strip() or "-",
+    }
+
+    if is_naishin:
+        row_dict.update({
+            '英語 内申': eng if eng is not None else "-",
+            '数学 内申': math_score if math_score is not None else "-",
+            '国語 内申': jpn if jpn is not None else "-",
+            '理科 内申': sci if sci is not None else "-",
+            '社会 内申': soc if soc is not None else "-",
+            '保体 内申': pe if pe is not None else "-",
+            '技家 内申': tech if tech is not None else "-",
+            '美術 内申': art if art is not None else "-",
+            '音楽 内申': mus if mus is not None else "-",
+            '英語 態度': att_eng if att_eng else "-",
+            '数学 態度': att_math if att_math else "-",
+            '国語 態度': att_jpn if att_jpn else "-",
+            '理科 態度': att_sci if att_sci else "-",
+            '社会 態度': att_soc if att_soc else "-",
+            '保体 態度': att_pe if att_pe else "-",
+            '技家 態度': att_gika if att_gika else "-",
+            '美術 態度': att_art if att_art else "-",
+            '音楽 態度': att_mus if att_mus else "-",
+        })
+    else:
+        scores_5 = [x for x in [eng, math_score, jpn, sci, soc] if x is not None]
+        total_5 = sum(scores_5) if scores_5 else "-"
+        scores_4 = [x for x in [pe, tech, home, mus, art] if x is not None]
+        total_9 = (sum(scores_5) + sum(scores_4)) if (scores_5 and scores_4 and test_type == "期末テスト") else "-"
+
+        # 公式の3科・5科偏差値が手入力されていれば優先し、未入力時のみ平均を補完
+        devs_5 = [x for x in [dev_eng, dev_math, dev_jpn, dev_sci, dev_soc] if x is not None]
+        final_dev_5 = dev_5 if dev_5 is not None else (round(sum(devs_5) / len(devs_5), 1) if devs_5 else "-")
+
+        devs_3 = [x for x in [dev_eng, dev_math, dev_jpn] if x is not None]
+        final_dev_3 = dev_3 if dev_3 is not None else (round(sum(devs_3) / len(devs_3), 1) if devs_3 else "-")
+
+        row_dict.update({
+            '英語': eng if eng is not None else "-",
+            '数学': math_score if math_score is not None else "-",
+            '国語': jpn if jpn is not None else "-",
+            '理科': sci if sci is not None else "-",
+            '社会': soc if soc is not None else "-",
+            '総合': total_5,
+            '英語 偏差値': dev_eng if dev_eng is not None else "-",
+            '数学 偏差値': dev_math if dev_math is not None else "-",
+            '国語 偏差値': dev_jpn if dev_jpn is not None else "-",
+            '理科 偏差値': dev_sci if dev_sci is not None else "-",
+            '社会 偏差値': dev_soc if dev_soc is not None else "-",
+            '偏差値_3科': final_dev_3,
+            '偏差値_5科': final_dev_5,
+            '保体': pe if pe is not None else "-",
+            '技術': tech if tech is not None else "-",
+            '家庭': home if home is not None else "-",
+            '音楽': mus if mus is not None else "-",
+            '美術': art if art is not None else "-",
+            '9科総合': total_9,
+        })
+    return row_dict
+
+
+def save_test_score(
+    date, name, test_type, eng, math_score, jpn, sci, soc,
+    dev_eng=None, dev_math=None, dev_jpn=None, dev_sci=None, dev_soc=None,
+    dev_3=None, dev_5=None,
+    pe=None, tech=None, home=None, mus=None, art=None, is_naishin=False,
+    att_eng=None, att_math=None, att_jpn=None, att_sci=None, att_soc=None,
+    att_pe=None, att_gika=None, att_art=None, att_mus=None,
+    student_id="", mock_name="", target_judge="", result_url="", memo=""
+):
+    gc = get_gc_client()
+    sh = gc.open_by_key(SPREADSHEET_ID)
+    ws = sh.worksheet("成績_定期テスト")
+    header = _ensure_test_score_columns(ws)
+
+    row_dict = _build_test_score_row_dict(
+        date, name, test_type, eng, math_score, jpn, sci, soc,
+        dev_eng, dev_math, dev_jpn, dev_sci, dev_soc, dev_3, dev_5,
+        pe, tech, home, mus, art, is_naishin,
+        att_eng, att_math, att_jpn, att_sci, att_soc,
+        att_pe, att_gika, att_art, att_mus,
+        student_id, mock_name, target_judge, result_url, memo
+    )
+    row_to_append = [row_dict.get(col, "-") for col in header]
+    ws.append_row(row_to_append, value_input_option="USER_ENTERED")
+    load_test_scores.clear()
+
+
+def update_test_score_data(
+    row_idx, date, name, test_type, eng, math_score, jpn, sci, soc,
+    dev_eng=None, dev_math=None, dev_jpn=None, dev_sci=None, dev_soc=None,
+    pe=None, tech=None, home=None, mus=None, art=None, is_naishin=False,
+    att_eng=None, att_math=None, att_jpn=None, att_sci=None, att_soc=None,
+    att_pe=None, att_gika=None, att_art=None, att_mus=None,
+    dev_3=None, dev_5=None,
+    student_id="", mock_name="", target_judge="", result_url="", memo=""
+):
+    """既存の成績データを上書き修正する関数"""
+    gc = get_gc_client()
+    sh = gc.open_by_key(SPREADSHEET_ID)
+    ws = sh.worksheet("成績_定期テスト")
+    header = _ensure_test_score_columns(ws)
+
+    row_dict = _build_test_score_row_dict(
+        date, name, test_type, eng, math_score, jpn, sci, soc,
+        dev_eng, dev_math, dev_jpn, dev_sci, dev_soc, dev_3, dev_5,
+        pe, tech, home, mus, art, is_naishin,
+        att_eng, att_math, att_jpn, att_sci, att_soc,
+        att_pe, att_gika, att_art, att_mus,
+        student_id, mock_name, target_judge, result_url, memo
+    )
+    row_to_update = [row_dict.get(col, "-") for col in header]
+    ws.update(values=[row_to_update], range_name=f"A{row_idx}", value_input_option="USER_ENTERED")
+    load_test_scores.clear()
 
 
 def get_student_quiz_records(student_name):
@@ -516,144 +692,6 @@ def batch_promote_students():
         return True, f"{promoted_count}名の生徒を進級させました！"
     else:
         return True, "進級対象の生徒がいませんでした。"
-
-
-def save_test_score(date, name, test_type, eng, math_score, jpn, sci, soc,
-                    dev_eng=None, dev_math=None, dev_jpn=None, dev_sci=None, dev_soc=None,
-                    dev_3=None, dev_5=None,
-                    pe=None, tech=None, home=None, mus=None, art=None, is_naishin=False,
-                    att_eng=None, att_math=None, att_jpn=None, att_sci=None, att_soc=None,
-                    att_pe=None, att_gika=None, att_art=None, att_mus=None):
-    ws = get_worksheet("成績_定期テスト")
-    header = ws.row_values(1)
-
-    required_cols = [
-        '日時', '生徒名', 'テスト種別',
-        '英語', '数学', '国語', '理科', '社会', '総合',
-        '英語 偏差値', '数学 偏差値', '国語 偏差値', '理科 偏差値', '社会 偏差値',
-        '偏差値_3科', '偏差値_5科',
-        '保体', '技術', '家庭', '美術', '音楽', '9科総合',
-        '英語 内申', '数学 内申', '国語 内申', '理科 内申', '社会 内申',
-        '保体 内申', '技家 内申', '美術 内申', '音楽 内申',
-        '英語 態度', '数学 態度', '国語 態度', '理科 態度', '社会 態度',
-        '保体 態度', '技家 態度', '美術 態度', '音楽 態度'
-    ]
-
-    missing_cols = [col for col in required_cols if col not in header]
-    if missing_cols:
-        if len(header) + len(missing_cols) > ws.col_count:
-            ws.add_cols(len(missing_cols) + 5)
-        header.extend(missing_cols)
-        ws.update(values=[header], range_name="A1")
-
-    row_dict = {'日時': date.strftime("%Y/%m/%d"), '生徒名': name, 'テスト種別': test_type}
-
-    if is_naishin:
-        row_dict.update({
-            '英語 内申': eng if eng is not None else "-",
-            '数学 内申': math_score if math_score is not None else "-",
-            '国語 内申': jpn if jpn is not None else "-",
-            '理科 内申': sci if sci is not None else "-",
-            '社会 内申': soc if soc is not None else "-",
-            '保体 内申': pe if pe is not None else "-",
-            '技家 内申': tech if tech is not None else "-",
-            '美術 内申': art if art is not None else "-",
-            '音楽 内申': mus if mus is not None else "-",
-            '英語 態度': att_eng if att_eng else "-",
-            '数学 態度': att_math if att_math else "-",
-            '国語 態度': att_jpn if att_jpn else "-",
-            '理科 態度': att_sci if att_sci else "-",
-            '社会 態度': att_soc if att_soc else "-",
-            '保体 態度': att_pe if att_pe else "-",
-            '技家 態度': att_gika if att_gika else "-",
-            '美術 態度': att_art if att_art else "-",
-            '音楽 態度': att_mus if att_mus else "-"
-        })
-    else:
-        scores_5 = [x for x in [eng, math_score, jpn, sci, soc] if x is not None]
-        total_5 = sum(scores_5) if scores_5 else "-"
-        scores_4 = [x for x in [pe, tech, home, mus, art] if x is not None]
-        total_9 = (sum(scores_5) + sum(scores_4)) if (scores_5 and scores_4 and test_type == "期末テスト") else "-"
-
-        devs_5 = [x for x in [dev_eng, dev_math, dev_jpn, dev_sci, dev_soc] if x is not None]
-        dev_5_avg = round(sum(devs_5) / len(devs_5), 1) if devs_5 else "-"
-        devs_3 = [x for x in [dev_eng, dev_math, dev_jpn] if x is not None]
-        dev_3_avg = round(sum(devs_3) / len(devs_3), 1) if devs_3 else "-"
-
-        row_dict.update({
-            '英語': eng if eng is not None else "-", '数学': math_score if math_score is not None else "-",
-            '国語': jpn if jpn is not None else "-", '理科': sci if sci is not None else "-",
-            '社会': soc if soc is not None else "-", '総合': total_5,
-            '英語 偏差値': dev_eng if dev_eng is not None else "-",
-            '数学 偏差値': dev_math if dev_math is not None else "-",
-            '国語 偏差値': dev_jpn if dev_jpn is not None else "-",
-            '理科 偏差値': dev_sci if dev_sci is not None else "-",
-            '社会 偏差値': dev_soc if dev_soc is not None else "-",
-            '偏差値_3科': dev_3_avg,
-            '偏差値_5科': dev_5_avg,
-            '保体': pe if pe is not None else "-", '技術': tech if tech is not None else "-",
-            '家庭': home if home is not None else "-", '音楽': mus if mus is not None else "-",
-            '美術': art if art is not None else "-",
-            '9科総合': total_9
-        })
-
-    row_to_append = [row_dict.get(col, "-") for col in header]
-    ws.append_row(row_to_append)
-    load_test_scores.clear()
-
-
-def update_test_score_data(row_idx, date, name, test_type, eng, math_score, jpn, sci, soc,
-                           dev_eng=None, dev_math=None, dev_jpn=None, dev_sci=None, dev_soc=None,
-                           pe=None, tech=None, home=None, mus=None, art=None, is_naishin=False,
-                           att_eng=None, att_math=None, att_jpn=None, att_sci=None, att_soc=None,
-                           att_pe=None, att_gika=None, att_art=None, att_mus=None):
-    """既存の成績データを上書き修正する関数"""
-    ws = get_worksheet("成績_定期テスト")
-    header = ws.row_values(1)
-
-    row_dict = {'日時': date.strftime("%Y/%m/%d"), '生徒名': name, 'テスト種別': test_type}
-
-    if is_naishin:
-        row_dict.update({
-            '英語 内申': eng if eng is not None else "-", '数学 内申': math_score if math_score is not None else "-",
-            '国語 内申': jpn if jpn is not None else "-", '理科 内申': sci if sci is not None else "-",
-            '社会 内申': soc if soc is not None else "-", '保体 内申': pe if pe is not None else "-",
-            '技家 内申': tech if tech is not None else "-", '美術 内申': art if art is not None else "-",
-            '音楽 内申': mus if mus is not None else "-",
-            '英語 態度': att_eng if att_eng else "-", '数学 態度': att_math if att_math else "-",
-            '国語 態度': att_jpn if att_jpn else "-", '理科 態度': att_sci if att_sci else "-",
-            '社会 態度': att_soc if att_soc else "-", '保体 態度': att_pe if att_pe else "-",
-            '技家 態度': att_gika if att_gika else "-", '美術 態度': att_art if att_art else "-",
-            '音楽 態度': att_mus if att_mus else "-"
-        })
-    else:
-        scores_5 = [x for x in [eng, math_score, jpn, sci, soc] if x is not None]
-        total_5 = sum(scores_5) if scores_5 else "-"
-        scores_4 = [x for x in [pe, tech, home, mus, art] if x is not None]
-        total_9 = (sum(scores_5) + sum(scores_4)) if (scores_5 and scores_4 and test_type == "期末テスト") else "-"
-
-        devs_5 = [x for x in [dev_eng, dev_math, dev_jpn, dev_sci, dev_soc] if x is not None]
-        dev_5_avg = round(sum(devs_5) / len(devs_5), 1) if devs_5 else "-"
-        devs_3 = [x for x in [dev_eng, dev_math, dev_jpn] if x is not None]
-        dev_3_avg = round(sum(devs_3) / len(devs_3), 1) if devs_3 else "-"
-
-        row_dict.update({
-            '英語': eng if eng is not None else "-", '数学': math_score if math_score is not None else "-",
-            '国語': jpn if jpn is not None else "-", '理科': sci if sci is not None else "-",
-            '社会': soc if soc is not None else "-", '総合': total_5,
-            '英語 偏差値': dev_eng if dev_eng is not None else "-", '数学 偏差値': dev_math if dev_math is not None else "-",
-            '国語 偏差値': dev_jpn if dev_jpn is not None else "-", '理科 偏差値': dev_sci if dev_sci is not None else "-",
-            '社会 偏差値': dev_soc if dev_soc is not None else "-",
-            '偏差値_3科': dev_3_avg, '偏差値_5科': dev_5_avg,
-            '保体': pe if pe is not None else "-", '技術': tech if tech is not None else "-",
-            '家庭': home if home is not None else "-", '音楽': mus if mus is not None else "-",
-            '美術': art if art is not None else "-", '9科総合': total_9
-        })
-
-    row_to_update = [row_dict.get(col, "-") for col in header]
-    ws.update(values=[row_to_update], range_name=f"A{row_idx}")
-    load_test_scores.clear()
-
 
 # --------------------------------------------------
 # conference_report.py
@@ -3003,3 +3041,287 @@ def save_fixed_shift_master(target_type: str, member_name: str, edited_df: pd.Da
     except Exception as e:
         print(f"固定シフトマスタの更新エラー: {e}")
         return False
+    
+# ==========================================================
+# 🌟 Phase 1 統合データベース関数群
+#    ・成績データ削除 / 保護者配慮メモ更新
+#    ・生徒_受講相性管理（レギュラー科目・回数・担当講師・相性）
+#    ・対応_クレーム履歴（不満足表明・対応ステータス管理）
+#    ・LINE履歴（報告書自動送信ログ ＋ Phase 2 GAS受信ログ兼用）
+# ==========================================================
+
+def _now_jst_str():
+    jst = timezone(timedelta(hours=9), 'JST')
+    return datetime.now(jst).strftime("%Y/%m/%d %H:%M:%S")
+
+
+def _get_or_create_sheet(sheet_title, headers, rows="2000"):
+    gc = get_gc_client()
+    sh = gc.open_by_key(SPREADSHEET_ID)
+    try:
+        ws = sh.worksheet(sheet_title)
+        if not ws.row_values(1):
+            ws.update(values=[headers], range_name="A1")
+    except gspread.exceptions.WorksheetNotFound:
+        ws = sh.add_worksheet(title=sheet_title, rows=rows, cols=str(max(10, len(headers) + 2)))
+        ws.update(values=[headers], range_name="A1")
+    return ws
+
+
+def delete_test_score_data(row_idx):
+    """成績_定期テストシートから指定行を削除する"""
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("成績_定期テスト")
+        ws.delete_rows(int(row_idx))
+        load_test_scores.clear()
+        return True
+    except Exception as e:
+        print(f"成績削除エラー: {e}")
+        return False
+
+
+def update_student_care_note(student_id: str, care_note: str):
+    """設定_生徒情報の「保護者配慮メモ」1セルだけを安全に更新する（列が無ければ自動追加）"""
+    from utils.report_guard import CARE_NOTE_COL_CANDIDATES
+
+    sid_target = str(student_id or "").strip()
+    if not sid_target or sid_target in ("NEW", "TRIAL"):
+        return False, "有効な生徒IDが指定されていません。"
+
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("設定_生徒情報")
+
+        headers = ws.row_values(1)
+        if "生徒ID" not in headers:
+            return False, "「生徒ID」列が見つかりません。"
+        id_col_idx = headers.index("生徒ID") + 1
+
+        care_col_idx = None
+        for cand in CARE_NOTE_COL_CANDIDATES:
+            if cand in headers:
+                care_col_idx = headers.index(cand) + 1
+                break
+
+        if care_col_idx is None:
+            care_col_idx = len(headers) + 1
+            if care_col_idx > ws.col_count:
+                ws.add_cols(2)
+            ws.update_cell(1, care_col_idx, "保護者配慮メモ")
+
+        id_col_vals = ws.col_values(id_col_idx)
+        target_row = None
+        for r_idx, val in enumerate(id_col_vals, start=1):
+            if r_idx == 1:
+                continue
+            if str(val).strip() == sid_target:
+                target_row = r_idx
+                break
+
+        if target_row is None:
+            return False, f"生徒ID「{sid_target}」が見つかりませんでした。"
+
+        ws.update_cell(target_row, care_col_idx, str(care_note or "").strip())
+        get_student_master.clear()
+        get_student_info.clear()
+        return True, "保存しました。"
+    except Exception as e:
+        return False, f"更新エラー: {e}"
+
+
+# --- ⑥ レギュラー受講科目・回数・講師相性 ---
+ENROLLMENT_HEADERS = [
+    "レコードID", "生徒ID", "生徒名", "科目", "週回数", "担当講師", "相性", "相性メモ", "更新日"
+]
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_enrollment_records():
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("生徒_受講相性管理")
+        records = ws.get_all_records(numericise_ignore=["all"])
+        return pd.DataFrame(records) if records else pd.DataFrame(columns=ENROLLMENT_HEADERS)
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame(columns=ENROLLMENT_HEADERS)
+    except Exception as e:
+        print(f"受講相性データ読み込みエラー: {e}")
+        return pd.DataFrame(columns=ENROLLMENT_HEADERS)
+
+
+def save_enrollment_record(student_id, student_name, subject, weekly_count, teacher_name, compatibility, memo="", record_id=None):
+    """レギュラー受講＆講師相性を新規追加または上書き更新する"""
+    import uuid
+    try:
+        ws = _get_or_create_sheet("生徒_受講相性管理", ENROLLMENT_HEADERS)
+        now_date = _now_jst_str().split(" ")[0]
+        rec_id = str(record_id).strip() if record_id else f"ENR-{uuid.uuid4().hex[:8].upper()}"
+
+        row_values = [
+            rec_id,
+            str(student_id).strip(),
+            str(student_name).strip(),
+            str(subject).strip(),
+            str(weekly_count).strip(),
+            str(teacher_name).strip(),
+            str(compatibility).strip(),
+            str(memo or "").strip(),
+            now_date
+        ]
+
+        if record_id:
+            all_vals = ws.get_all_values()
+            for i, row in enumerate(all_vals[1:], start=2):
+                if len(row) > 0 and str(row[0]).strip() == rec_id:
+                    ws.update(values=[row_values], range_name=f"A{i}:I{i}", value_input_option="USER_ENTERED")
+                    load_enrollment_records.clear()
+                    return True
+
+        ws.append_row(row_values, value_input_option="USER_ENTERED")
+        load_enrollment_records.clear()
+        return True
+    except Exception as e:
+        print(f"受講相性保存エラー: {e}")
+        return False
+
+
+def delete_enrollment_record(record_id):
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("生徒_受講相性管理")
+        all_vals = ws.get_all_values()
+        for i, row in enumerate(all_vals[1:], start=2):
+            if len(row) > 0 and str(row[0]).strip() == str(record_id).strip():
+                ws.delete_rows(i)
+                load_enrollment_records.clear()
+                return True
+        return False
+    except Exception as e:
+        print(f"受講相性削除エラー: {e}")
+        return False
+
+
+# --- ⑤ 不満足・クレーム対応履歴 ---
+CLAIM_HEADERS = [
+    "履歴ID", "発生日", "生徒ID", "生徒名", "経路", "深刻度", "カテゴリ",
+    "内容", "対応状況", "対応策・再発防止", "担当者", "更新日時"
+]
+
+@st.cache_data(ttl=180, show_spinner=False)
+def load_claim_records():
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("対応_クレーム履歴")
+        records = ws.get_all_records(numericise_ignore=["all"])
+        return pd.DataFrame(records) if records else pd.DataFrame(columns=CLAIM_HEADERS)
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame(columns=CLAIM_HEADERS)
+    except Exception as e:
+        print(f"クレーム履歴読み込みエラー: {e}")
+        return pd.DataFrame(columns=CLAIM_HEADERS)
+
+
+def save_claim_record(
+    occur_date, student_id, student_name, channel, severity, category,
+    content, status="未対応", action_plan="", staff="", claim_id=None
+):
+    """不満足・クレーム履歴を新規登録または更新する"""
+    import uuid
+    try:
+        ws = _get_or_create_sheet("対応_クレーム履歴", CLAIM_HEADERS)
+        date_str = occur_date.strftime("%Y/%m/%d") if hasattr(occur_date, "strftime") else str(occur_date)
+        now_str = _now_jst_str()
+        cid = str(claim_id).strip() if claim_id else f"CLM-{uuid.uuid4().hex[:8].upper()}"
+
+        row_values = [
+            cid,
+            date_str,
+            str(student_id).strip(),
+            str(student_name).strip(),
+            str(channel).strip(),
+            str(severity).strip(),
+            str(category).strip(),
+            str(content or "").strip(),
+            str(status).strip(),
+            str(action_plan or "").strip(),
+            str(staff or "").strip(),
+            now_str
+        ]
+
+        if claim_id:
+            all_vals = ws.get_all_values()
+            for i, row in enumerate(all_vals[1:], start=2):
+                if len(row) > 0 and str(row[0]).strip() == cid:
+                    ws.update(values=[row_values], range_name=f"A{i}:L{i}", value_input_option="USER_ENTERED")
+                    load_claim_records.clear()
+                    return True
+
+        ws.append_row(row_values, value_input_option="USER_ENTERED")
+        load_claim_records.clear()
+        return True
+    except Exception as e:
+        print(f"クレーム履歴保存エラー: {e}")
+        return False
+
+
+def delete_claim_record(claim_id):
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("対応_クレーム履歴")
+        all_vals = ws.get_all_values()
+        for i, row in enumerate(all_vals[1:], start=2):
+            if len(row) > 0 and str(row[0]).strip() == str(claim_id).strip():
+                ws.delete_rows(i)
+                load_claim_records.clear()
+                return True
+        return False
+    except Exception as e:
+        print(f"クレーム履歴削除エラー: {e}")
+        return False
+
+
+# --- ①② LINE送受信履歴（Phase 1：報告書送信自動保存 ／ Phase 2：GAS受信Webhook兼用） ---
+LINE_HISTORY_HEADERS = [
+    "日時", "方向", "校舎", "生徒ID", "生徒名", "種別", "本文", "担当者"
+]
+
+def save_line_history(direction, branch, student_id, student_name, msg_type, body, staff=""):
+    """LINEの送信・受信履歴を1行追記する（Phase 2のGAS受信ログと同一フォーマット）"""
+    try:
+        ws = _get_or_create_sheet("LINE履歴", LINE_HISTORY_HEADERS, rows="5000")
+        ws.append_row([
+            _now_jst_str(),
+            str(direction).strip(),
+            str(branch).strip(),
+            str(student_id).strip(),
+            str(student_name).strip(),
+            str(msg_type).strip(),
+            str(body or "").strip(),
+            str(staff or "").strip()
+        ], value_input_option="RAW")
+        load_line_history.clear()
+        return True
+    except Exception as e:
+        print(f"LINE履歴保存エラー: {e}")
+        return False
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def load_line_history():
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("LINE履歴")
+        records = ws.get_all_records(numericise_ignore=["all"])
+        return pd.DataFrame(records) if records else pd.DataFrame(columns=LINE_HISTORY_HEADERS)
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame(columns=LINE_HISTORY_HEADERS)
+    except Exception as e:
+        print(f"LINE履歴読み込みエラー: {e}")
+        return pd.DataFrame(columns=LINE_HISTORY_HEADERS)
