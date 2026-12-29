@@ -14,6 +14,7 @@ from utils.g_sheets import (
     update_student_homework_rate,
     add_new_textbook,
     get_textbook_master,
+    get_textbook_page_master,
     save_quizzes_to_dedicated_sheet,
     get_quiz_master_dict,
     get_type_advice_dict,
@@ -47,6 +48,7 @@ from utils.report_composer import (
     CAT_FOLLOW,
     CAT_BRING,
     CAT_HANDOVER,
+    detect_units_from_progress,
     get_chips_for_category,
     compose_split_report,
     compose_bring_text,
@@ -73,6 +75,9 @@ def cached_get_textbook_master():
     dct = robust_api_call(get_textbook_master, fallback_value={})
     return dict(dct)
 
+def cached_get_textbook_page_master():
+    dct = robust_api_call(get_textbook_page_master, fallback_value={})
+    return dict(dct)
 
 def cached_get_quiz_master():
     dct = robust_api_call(get_quiz_master_dict, fallback_value={})
@@ -348,6 +353,7 @@ def _render_student_workspace(
     student_df: pd.DataFrame,
     student_options: list[str],
     textbook_master: dict,
+    textbook_page_master: dict,
     text_options: list[str],
     quiz_details: dict,
     quiz_names: list[str],
@@ -643,6 +649,7 @@ def _render_student_workspace(
                     get_textbook_master.clear()
 
             advanced_p_list = []
+            progress_entries = []  # 🌟 ページ数→単元自動判定用の収集リスト
             if selected_texts and "🆕 新規テキスト入力" not in selected_texts:
                 text_name_str = "、".join(selected_texts)
                 for t_idx, text_name in enumerate(selected_texts):
@@ -658,7 +665,11 @@ def _render_student_workspace(
                         else:
                             unit_options = []
                         adv_units = st.multiselect("実施した単元（複数可）", unit_options, key=f"adv_unit_{b}_{i}_{t_idx}")
-                        advanced_p_list.append(f"{text_name}: {', '.join(adv_units)}" if adv_units else f"{text_name}: -")
+                        if adv_units:
+                            advanced_p_list.append(f"{text_name}: {', '.join(adv_units)}")
+                            progress_entries.append({"text": text_name, "units": adv_units})
+                        else:
+                            advanced_p_list.append(f"{text_name}: -")
                     else:
                         c_rng, c_s, c_e = st.columns([0.8, 1, 1])
                         num_adv_ranges = int(c_rng.number_input("範囲数", min_value=1, max_value=5, value=1, key=f"adv_ranges_num_{b}_{i}_{t_idx}"))
@@ -674,6 +685,7 @@ def _render_student_workspace(
                                 adv_end = a_e_col.number_input(f"終了P ({r_idx+1})", min_value=0, value=0, key=f"adv_e_{b}_{i}_{t_idx}_{r_idx}")
                             if adv_end >= adv_start and adv_end > 0:
                                 advanced_p_list.append(f"{text_name}: P.{adv_start}〜{adv_end}")
+                                progress_entries.append({"text": text_name, "start": adv_start, "end": adv_end})
                                 has_valid_range = True
                         if not has_valid_range:
                             advanced_p_list.append(f"{text_name}: -")
@@ -681,6 +693,13 @@ def _render_student_workspace(
             else:
                 text_name_str = "-"
                 advanced_p_str = "-"
+
+            # 🌟 テキスト情報一覧のページ範囲から単元名を自動判定
+            unit_detect = detect_units_from_progress(progress_entries, textbook_page_master)
+            detected_units = unit_detect["all_units"]
+            units_by_text = unit_detect["by_text"]
+            if detected_units:
+                st.success(f"🏷️ **自動判定した単元：** {' ／ '.join(detected_units)}")
 
             # 任意トグル（普段は閉じてスッキリさせる）
             t_col1, t_col2 = st.columns(2)
@@ -842,13 +861,27 @@ def _render_student_workspace(
                 trial_parent = st.text_area("👪 保護者へお伝えしたいこと", height=95, key=f"p_msg_{b}_{i}")
             else:
                 st.markdown(f"##### ⑥ 報告書チップ選択（{subject}用・タップで右側に自動生成）")
-                st.caption("必要なチップを選ぶだけで保護者向け文章が完成します。右側のプレビューで直接手直しも可能です。")
 
-                stumble_opts = [c["label"] for c in get_chips_for_category(chips_rows, CAT_STUMBLE, subject=subject)]
-                tip_opts = [c["label"] for c in get_chips_for_category(chips_rows, CAT_TIP, subject=subject)]
-                ex_opts = [c["label"] for c in get_chips_for_category(chips_rows, CAT_EXERCISE, subject=subject)]
-                good_opts = [c["label"] for c in get_chips_for_category(chips_rows, CAT_GOOD, subject=subject)]
-                follow_opts = [c["label"] for c in get_chips_for_category(chips_rows, CAT_FOLLOW, subject=subject)]
+                stumble_items = get_chips_for_category(chips_rows, CAT_STUMBLE, subject=subject, detected_units=detected_units)
+                tip_items = get_chips_for_category(chips_rows, CAT_TIP, subject=subject, detected_units=detected_units)
+                ex_items = get_chips_for_category(chips_rows, CAT_EXERCISE, subject=subject, detected_units=detected_units)
+                good_items = get_chips_for_category(chips_rows, CAT_GOOD, subject=subject, detected_units=detected_units)
+                follow_items = get_chips_for_category(chips_rows, CAT_FOLLOW, subject=subject, detected_units=detected_units)
+
+                unit_hit_count = sum(
+                    1 for item in (stumble_items + tip_items + ex_items + good_items + follow_items)
+                    if item.get("is_unit_specific")
+                )
+                if detected_units and unit_hit_count > 0:
+                    st.caption(f"🎯 単元「{'・'.join(detected_units)}」専用のアドバイスチップが **{unit_hit_count}件** 先頭に追加されました！")
+                else:
+                    st.caption("必要なチップを選ぶだけで保護者向け文章が完成します。右側のプレビューで直接手直しも可能です。")
+
+                stumble_opts = [c["display_label"] for c in stumble_items]
+                tip_opts = [c["display_label"] for c in tip_items]
+                ex_opts = [c["display_label"] for c in ex_items]
+                good_opts = [c["display_label"] for c in good_items]
+                follow_opts = [c["display_label"] for c in follow_items]
 
                 sel_stumbles = _pill_multi("🔍 本日のつまずき・課題（アドバイス①）", stumble_opts, key=f"chip_stumble_{b}_{i}")
                 sel_tips = _pill_multi("💡 指導したコツ・手順（アドバイス②）", tip_opts, key=f"chip_tip_{b}_{i}")
@@ -889,6 +922,8 @@ def _render_student_workspace(
                     selected_follows=sel_follows,
                     specific_note=specific_note,
                     chips_rows=chips_rows,
+                    detected_units=detected_units,
+                    units_by_text=units_by_text,
                 )
 
     # ==========================================================
@@ -1324,6 +1359,7 @@ def render_multi_input_page():
         st.divider()
         if st.button("🔄 報告書チップ設定を再読込", use_container_width=True):
             get_report_chips_master.clear()
+            get_textbook_page_master.clear()
             st.success("✅ スプレッドシートの最新チップを読み込みます。")
             time.sleep(0.8)
             st.rerun()
@@ -1344,6 +1380,7 @@ def render_multi_input_page():
 
     teacher_names = safe_get_teacher_names()
     textbook_master = cached_get_textbook_master()
+    textbook_page_master = cached_get_textbook_page_master()
     text_options = list(textbook_master.keys())
 
     quiz_details = cached_get_quiz_master()
@@ -1422,7 +1459,7 @@ def render_multi_input_page():
                 data_item, saved_now = _render_student_workspace(
                     b, 0, num_students, date, teacher_name, class_slot, actual_class_type,
                     next_class_slot, next_slot_short, next_actual_class_type,
-                    student_df, student_options, textbook_master, text_options,
+                    student_df, student_options, textbook_master, textbook_page_master, text_options,
                     quiz_details, quiz_names, df_all_logs, type_advice_dict,
                     chips_rows, ai_rewrite_enabled,
                 )
@@ -1431,7 +1468,6 @@ def render_multi_input_page():
                 if saved_now:
                     single_save_triggered = True
             else:
-                # 誰を選択中・保存済みかはタブのすぐ上に表示（タブ名自体は固定にしてタブ1への強制リセットを防止）
                 status_badges = [_get_student_tab_label(b, i) for i in range(num_students)]
                 st.markdown(" ｜ ".join(status_badges))
 
@@ -1442,7 +1478,7 @@ def render_multi_input_page():
                         data_item, saved_now = _render_student_workspace(
                             b, i, num_students, date, teacher_name, class_slot, actual_class_type,
                             next_class_slot, next_slot_short, next_actual_class_type,
-                            student_df, student_options, textbook_master, text_options,
+                            student_df, student_options, textbook_master, textbook_page_master, text_options,
                             quiz_details, quiz_names, df_all_logs, type_advice_dict,
                             chips_rows, ai_rewrite_enabled,
                         )
