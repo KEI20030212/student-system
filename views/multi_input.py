@@ -1431,7 +1431,11 @@ def render_multi_input_page():
                 if saved_now:
                     single_save_triggered = True
             else:
-                stu_tab_labels = [_get_student_tab_label(b, i) for i in range(num_students)]
+                # 誰を選択中・保存済みかはタブのすぐ上に表示（タブ名自体は固定にしてタブ1への強制リセットを防止）
+                status_badges = [_get_student_tab_label(b, i) for i in range(num_students)]
+                st.markdown(" ｜ ".join(status_badges))
+
+                stu_tab_labels = [f"👤 生徒 {i+1}" for i in range(num_students)]
                 stu_tabs = st.tabs(stu_tab_labels)
                 for i in range(num_students):
                     with stu_tabs[i]:
