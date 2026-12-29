@@ -3325,3 +3325,164 @@ def load_line_history():
     except Exception as e:
         print(f"LINE履歴読み込みエラー: {e}")
         return pd.DataFrame(columns=LINE_HISTORY_HEADERS)
+    
+# --- ⑦ 三者面談 記録履歴（音声・文字起こしDriveURL ＋ Gemini構造化要約） ---
+INTERVIEW_HEADERS = [
+    "面談ID", "面談日", "生徒ID", "生徒名", "面談種別", "同席者", "担当",
+    "リスク判定", "リスク根拠", "全体サマリー",
+    "保護者の要望", "保護者・生徒の不安", "決定事項",
+    "次回アクション(教室長)", "次回アクション(講師)", "次回アクション(家庭・生徒)",
+    "配慮メモ追記案", "音声DriveURL", "文字起こしURL", "更新日時"
+]
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def load_interview_records():
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("面談_記録履歴")
+        records = ws.get_all_records(numericise_ignore=["all"])
+        return pd.DataFrame(records) if records else pd.DataFrame(columns=INTERVIEW_HEADERS)
+    except gspread.exceptions.WorksheetNotFound:
+        return pd.DataFrame(columns=INTERVIEW_HEADERS)
+    except Exception as e:
+        print(f"面談記録読み込みエラー: {e}")
+        return pd.DataFrame(columns=INTERVIEW_HEADERS)
+
+
+def save_interview_record(
+    interview_date, student_id, student_name, interview_type, participants, staff,
+    risk_level, risk_reason, summary, parent_requests, concerns, decisions,
+    action_manager, action_teacher, action_family, care_note_draft="",
+    audio_url="", transcript_url="", interview_id=None
+):
+    """三者面談の構造化記録を新規保存または上書き更新する"""
+    import uuid
+    try:
+        ws = _get_or_create_sheet("面談_記録履歴", INTERVIEW_HEADERS)
+        date_str = interview_date.strftime("%Y/%m/%d") if hasattr(interview_date, "strftime") else str(interview_date)
+        now_str = _now_jst_str()
+        mid = str(interview_id).strip() if interview_id else f"MTG-{uuid.uuid4().hex[:8].upper()}"
+
+        row_values = [
+            mid,
+            date_str,
+            str(student_id).strip(),
+            str(student_name).strip(),
+            str(interview_type).strip(),
+            str(participants or "").strip(),
+            str(staff or "").strip(),
+            str(risk_level or "低").strip(),
+            str(risk_reason or "").strip(),
+            str(summary or "").strip(),
+            str(parent_requests or "").strip(),
+            str(concerns or "").strip(),
+            str(decisions or "").strip(),
+            str(action_manager or "").strip(),
+            str(action_teacher or "").strip(),
+            str(action_family or "").strip(),
+            str(care_note_draft or "").strip(),
+            str(audio_url or "").strip(),
+            str(transcript_url or "").strip(),
+            now_str,
+        ]
+
+        if interview_id:
+            all_vals = ws.get_all_values()
+            end_col = gspread.utils.rowcol_to_a1(1, len(INTERVIEW_HEADERS)).rstrip("1")
+            for i, row in enumerate(all_vals[1:], start=2):
+                if len(row) > 0 and str(row[0]).strip() == mid:
+                    ws.update(values=[row_values], range_name=f"A{i}:{end_col}{i}", value_input_option="RAW")
+                    load_interview_records.clear()
+                    return True
+
+        ws.append_row(row_values, value_input_option="RAW")
+        load_interview_records.clear()
+        return True
+    except Exception as e:
+        print(f"面談記録保存エラー: {e}")
+        return False
+
+
+def delete_interview_record(interview_id):
+    try:
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("面談_記録履歴")
+        all_vals = ws.get_all_values()
+        for i, row in enumerate(all_vals[1:], start=2):
+            if len(row) > 0 and str(row[0]).strip() == str(interview_id).strip():
+                ws.delete_rows(i)
+                load_interview_records.clear()
+                return True
+        return False
+    except Exception as e:
+        print(f"面談記録削除エラー: {e}")
+        return False
+    
+# ==========================================================
+# 🧩 選択式授業報告書：「設定_報告書チップ」マスタ読み込み（自動初期化対応）
+# ==========================================================
+
+REPORT_CHIP_SHEET_NAME = "設定_報告書チップ"
+
+
+def _raw_get_report_chips_master():
+    """
+    【裏方専用】「設定_報告書チップ」シートを取得する。
+    シートが存在しない、またはデータが空の場合は初期チップを自動投入する。
+    """
+    from utils.report_composer import (
+        REPORT_CHIP_HEADERS,
+        DEFAULT_REPORT_CHIPS,
+        default_report_chips_as_dicts,
+    )
+
+    gc = get_gc_client()
+    sh = gc.open_by_key(SPREADSHEET_ID)
+
+    try:
+        ws = sh.worksheet(REPORT_CHIP_SHEET_NAME)
+        values = ws.get_all_values()
+    except gspread.exceptions.WorksheetNotFound:
+        ws = sh.add_worksheet(
+            title=REPORT_CHIP_SHEET_NAME,
+            rows=str(max(200, len(DEFAULT_REPORT_CHIPS) + 50)),
+            cols=str(len(REPORT_CHIP_HEADERS) + 2),
+        )
+        values = []
+
+    # ヘッダー未設定またはデータ0件なら初期セットを自動投入
+    if len(values) <= 1:
+        init_rows = [REPORT_CHIP_HEADERS] + DEFAULT_REPORT_CHIPS
+        ws.update(values=init_rows, range_name="A1", value_input_option="USER_ENTERED")
+        return default_report_chips_as_dicts()
+
+    headers = [str(h).strip() for h in values[0]]
+    rows_out = []
+    for raw_row in values[1:]:
+        if not any(str(cell).strip() for cell in raw_row):
+            continue
+        row_dict = {}
+        for idx, col_name in enumerate(headers):
+            if not col_name:
+                continue
+            row_dict[col_name] = raw_row[idx] if idx < len(raw_row) else ""
+        rows_out.append(row_dict)
+
+    return rows_out if rows_out else default_report_chips_as_dicts()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_report_chips_master():
+    """
+    【全画面からの窓口】
+    設定_報告書チップを安全に読み込み、1時間キャッシュする。
+    APIエラー時はデフォルトチップへフォールバックして入力業務を止めない。
+    """
+    from utils.api_guard import robust_api_call
+    from utils.report_composer import default_report_chips_as_dicts
+
+    rows = robust_api_call(_raw_get_report_chips_master, fallback_value=default_report_chips_as_dicts())
+    return [dict(r) for r in rows] if rows else default_report_chips_as_dicts()
