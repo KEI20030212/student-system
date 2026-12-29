@@ -3431,7 +3431,8 @@ REPORT_CHIP_SHEET_NAME = "設定_報告書チップ"
 def _raw_get_report_chips_master():
     """
     【裏方専用】「設定_報告書チップ」シートを取得する。
-    シートが存在しない、またはデータが空の場合は初期チップを自動投入する。
+    - シートが存在しない／空の場合は初期チップ（単元別サンプル含む）を自動投入する
+    - 既存シートに「単元キーワード」列が無い場合は右端へ安全に自動追加する
     """
     from utils.report_composer import (
         REPORT_CHIP_HEADERS,
@@ -3448,18 +3449,27 @@ def _raw_get_report_chips_master():
     except gspread.exceptions.WorksheetNotFound:
         ws = sh.add_worksheet(
             title=REPORT_CHIP_SHEET_NAME,
-            rows=str(max(200, len(DEFAULT_REPORT_CHIPS) + 50)),
+            rows=str(max(250, len(DEFAULT_REPORT_CHIPS) + 60)),
             cols=str(len(REPORT_CHIP_HEADERS) + 2),
         )
         values = []
 
-    # ヘッダー未設定またはデータ0件なら初期セットを自動投入
     if len(values) <= 1:
         init_rows = [REPORT_CHIP_HEADERS] + DEFAULT_REPORT_CHIPS
         ws.update(values=init_rows, range_name="A1", value_input_option="USER_ENTERED")
         return default_report_chips_as_dicts()
 
     headers = [str(h).strip() for h in values[0]]
+
+    # 既存シートに「単元キーワード」列がまだ無ければ右端へ自動追加
+    missing_cols = [c for c in REPORT_CHIP_HEADERS if c not in headers]
+    if missing_cols:
+        if len(headers) + len(missing_cols) > ws.col_count:
+            ws.add_cols(len(missing_cols) + 2)
+        for col_name in missing_cols:
+            ws.update_cell(1, len(headers) + 1, col_name)
+            headers.append(col_name)
+
     rows_out = []
     for raw_row in values[1:]:
         if not any(str(cell).strip() for cell in raw_row):
